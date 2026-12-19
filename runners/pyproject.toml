@@ -1,0 +1,25 @@
+[project]
+name = "halide-gpu-runner"
+version = "0.1.0"
+description = "Ephemeral self-hosted GitHub Actions GPU runner supervisor for Halide CI"
+requires-python = ">=3.12"
+dependencies = [
+    "pyjwt[crypto]>=2.10",
+    "requests>=2.32",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0",
+    "ty~=0.0.65",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ty.environment]
+extra-paths = ["."]
+
+[tool.ty.src]
+include = ["supervisor", "tests"]

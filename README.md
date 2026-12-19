@@ -142,6 +142,12 @@ the worker to start automatically are provided under `worker/`:
   sets up Visual Studio 2022, installs uv, and bootstraps vcpkg with the
   required libraries.
 
+# Self-hosted GitHub Actions GPU runners
+
+Provisioning scripts, Dockerfiles, host supervisor, and spin-up documentation
+for Halide's ephemeral self-hosted GitHub Actions GPU runners live in
+[`runners/`](runners/README.md).
+
 [Caddy]: https://caddyserver.com
 [dc]: https://docs.docker.com/compose/
 [halide/pypi]: https://github.com/halide/pypi

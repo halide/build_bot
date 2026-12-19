@@ -12,8 +12,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
 
-      - name: Test GitHub check reporting
+      - name: Test GitHub check reporting and GPU runner supervisor
         run: uv run --package master pytest
+
+      - name: Test standalone GPU runner supervisor package
+        run: uv run --directory runners pytest
 
       - name: Check config
         run: |
@@ -31,6 +34,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv lock --check
+      - run: uv lock --check --directory runners
 
   ruff:
     runs-on: ubuntu-slim
@@ -54,13 +58,16 @@ jobs:
       - name: Type-check master config
         run: uv run --package master ty check --error-on-warning master/master.cfg master/custom_steps.py
 
+      - name: Type-check GPU runner supervisor
+        run: uv run --directory runners ty check --error-on-warning supervisor tests
+
   bandit:
     runs-on: ubuntu-slim
     steps:
       - uses: actions/checkout@v4
 
       - name: Run bandit
-        run: pipx run bandit -c pyproject.toml -r master/master.cfg master/custom_steps.py master/buildbot.tac worker/buildbot.tac
+        run: pipx run bandit -c pyproject.toml -r master/master.cfg master/custom_steps.py master/buildbot.tac worker/buildbot.tac runners/supervisor
 
   codespell:
     runs-on: ubuntu-slim
@@ -76,7 +83,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Run vulture
-        run: pipx run vulture master/master.cfg master/custom_steps.py master/buildbot.tac worker/buildbot.tac
+        run: pipx run vulture master/master.cfg master/custom_steps.py master/buildbot.tac worker/buildbot.tac runners/supervisor
 
   caddy-fmt:
     runs-on: ubuntu-slim

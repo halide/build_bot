@@ -10,8 +10,8 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["test"]
-pythonpath = ["master"]
+testpaths = ["test", "runners/tests"]
+pythonpath = ["master", "runners"]
 
 [tool.ruff]
 line-length = 120
@@ -23,10 +23,10 @@ ignore = [
 ]
 
 [tool.ty.environment]
-extra-paths = ["master"]
+extra-paths = ["master", "runners"]
 
 [tool.ty.src]
-include = ["master/custom_steps.py", "master/github_app_check_push.py"]
+include = ["master/custom_steps.py", "master/github_app_check_push.py", "runners/supervisor", "runners/tests"]
 
 [tool.bandit]
 targets = [
@@ -35,6 +35,7 @@ targets = [
     "master/github_app_check_push.py",
     "master/buildbot.tac",
     "worker/buildbot.tac",
+    "runners/supervisor",
 ]
 skips = [
     "B101",  # assert_used: asserts are intentional for config validation
@@ -47,11 +48,13 @@ paths = [
     "master/github_app_check_push.py",
     "master/buildbot.tac",
     "worker/buildbot.tac",
+    "runners/supervisor",
 ]
 min_confidence = 80
 
 [tool.codespell]
-skip = ".venv,*.pyc,__pycache__"
+skip = ".venv,*.pyc,__pycache__,uv.lock"
 
 [tool.uv.workspace]
 members = ["master", "worker"]
+exclude = ["runners"]
