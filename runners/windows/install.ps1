@@ -383,20 +383,25 @@ if ($isAdmin)
 
     if (-not $SkipOpenSSH)
     {
-        Write-Host "Enabling OpenSSH Server..."
-        $sshCap = Get-WindowsCapability -Online -Name "OpenSSH.Server*" | Select-Object -First 1
-        if (-not $sshCap)
+        $sshdService = Get-Service -Name sshd -ErrorAction SilentlyContinue
+        if (-not $sshdService)
         {
-            Write-Warning "OpenSSH.Server Windows capability was not found; skipping OpenSSH setup."
-        }
-        else
-        {
-            if ($sshCap.State -ne "Installed")
+            Write-Host "Installing OpenSSH Server..."
+            $sshCap = Get-WindowsCapability -Online -Name "OpenSSH.Server*" | Select-Object -First 1
+            if (-not $sshCap)
+            {
+                Write-Warning "OpenSSH.Server Windows capability was not found; skipping OpenSSH setup."
+            }
+            elseif ($sshCap.State -ne "Installed")
             {
                 Write-Host "Installing Windows capability $($sshCap.Name)..."
                 Add-WindowsCapability -Online -Name $sshCap.Name | Out-Null
             }
+            $sshdService = Get-Service -Name sshd -ErrorAction SilentlyContinue
+        }
 
+        if ($sshdService)
+        {
             $openSshKey = "HKLM:\SOFTWARE\OpenSSH"
             if (-not (Test-Path $openSshKey))
             {
@@ -405,8 +410,14 @@ if ($isAdmin)
             Set-ItemProperty -Path $openSshKey -Name "DefaultShell" `
                 -Value "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -Type String
 
-            Set-Service -Name sshd -StartupType Automatic
-            Start-Service -Name sshd
+            if ($sshdService.StartType -ne "Automatic")
+            {
+                Set-Service -Name sshd -StartupType Automatic
+            }
+            if ($sshdService.Status -ne "Running")
+            {
+                Start-Service -Name sshd
+            }
 
             $publicProfiles = @(
                 Get-NetConnectionProfile -ErrorAction SilentlyContinue |
@@ -442,7 +453,7 @@ if ($isAdmin)
             {
                 Enable-NetFirewallRule -Name "OpenSSH-Server-In-TCP" | Out-Null
             }
-            Write-Host "Enabled OpenSSH Server (sshd running, port 22 open on Private/Domain, default shell PowerShell)."
+            Write-Host "OpenSSH Server is enabled (sshd running, port 22 open on Private/Domain, default shell PowerShell)."
         }
     }
 }
