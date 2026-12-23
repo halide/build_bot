@@ -24,7 +24,10 @@ param(
     [string]$RunnerName = $env:COMPUTERNAME,
     [string]$RunnerDir = "C:\actions-runner",
     [string]$SecretsDir = "C:\halide-runner-secrets",
+    [string]$StateDir = "C:\ProgramData\halide-gpu-runner",
     [string]$RunnerUser = "$env:COMPUTERNAME\$env:USERNAME",
+    [string]$Org = "halide",
+    [string]$PrivateKeySource = "",
     [string]$RunnerVersion = "2.339.1",
     [string]$RunnerSha256 = "f9db00513c1fd98332b2a58c3a4ddc9598074e90f729f465c71a3057048ec54d",
     [string]$MinDriverVersion = "576.02",
@@ -64,6 +67,18 @@ function Compare-DriverVersion([string]$Actual, [string]$Minimum)
 Set-Location $PSScriptRoot
 $runnersDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $isAdmin = Test-IsAdministrator
+
+if ($isAdmin)
+{
+    try
+    {
+        $null = ([System.Security.Principal.NTAccount]$RunnerUser).Translate([System.Security.Principal.SecurityIdentifier])
+    }
+    catch
+    {
+        Fail "RunnerUser '$RunnerUser' does not exist or could not be resolved. Create the local user first before running install.ps1."
+    }
+}
 
 ##
 # 1. Check required host tools and NVIDIA driver version
@@ -127,6 +142,37 @@ if ($LASTEXITCODE -ne 0)
 {
     Fail "winget import failed with exit code $LASTEXITCODE"
 }
+
+# Refresh PATH and ensure CMake/ctest is on the Machine PATH (CMake's MSI does
+# not always add itself to PATH during silent winget installs).
+$machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$env:Path = "$machinePath;$userPath"
+
+if (-not (Get-Command ctest -ErrorAction SilentlyContinue))
+{
+    $cmakeBinDir = "C:\Program Files\CMake\bin"
+    if (Test-Path (Join-Path $cmakeBinDir "ctest.exe"))
+    {
+        if ($isAdmin)
+        {
+            $currentMachinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+            if (-not ($currentMachinePath.Split(";") -contains $cmakeBinDir))
+            {
+                [Environment]::SetEnvironmentVariable("Path", "$currentMachinePath;$cmakeBinDir", "Machine")
+                Write-Host "Added $cmakeBinDir to Machine PATH."
+            }
+        }
+        $env:Path = "$cmakeBinDir;$env:Path"
+    }
+}
+
+if (-not (Get-Command ctest -ErrorAction SilentlyContinue))
+{
+    Fail "ctest was not found on PATH after winget import; verify Kitware.CMake installed cleanly."
+}
+$ctestVersion = (& ctest --version | Select-Object -First 1)
+Write-Host "Detected $ctestVersion."
 
 ##
 # 4. Install uv
@@ -224,8 +270,11 @@ if ($isAdmin)
 }
 
 ##
-# 6. Prepare host-only secrets directory and sync Python supervisor environment
+# 6. Prepare host-only secrets directory, install PEM key if available, and
+#    sync Python supervisor environment into machine-shared StateDir
 ##
+
+$keyPath = Join-Path $SecretsDir "github_app_private_key.pem"
 
 if (-not (Test-Path $SecretsDir))
 {
@@ -246,11 +295,128 @@ else
     Write-Warning "Not running elevated; manually restrict ACLs on $SecretsDir so only Administrators and $RunnerUser can read it."
 }
 
-Write-Host "Syncing lightweight Python supervisor environment in $runnersDir..."
-& uv sync --directory $runnersDir --frozen --no-dev
-if ($LASTEXITCODE -ne 0)
+function Set-PrivateKeyAcl([string]$Path)
 {
-    Fail "uv sync failed with exit code $LASTEXITCODE"
+    if ($isAdmin -and (Test-Path -LiteralPath $Path -PathType Leaf))
+    {
+        & icacls $Path /inheritance:r /grant:r "Administrators:F" "SYSTEM:F" "${RunnerUser}:R" | Out-Null
+        if ($LASTEXITCODE -ne 0)
+        {
+            Write-Warning "icacls exited with $LASTEXITCODE on $Path; manually verify its ACLs."
+        }
+    }
+}
+
+if ($PrivateKeySource)
+{
+    if (-not (Test-Path -LiteralPath $PrivateKeySource -PathType Leaf))
+    {
+        Fail "PrivateKeySource file not found: $PrivateKeySource"
+    }
+    Copy-Item -LiteralPath $PrivateKeySource -Destination $keyPath -Force
+    Set-PrivateKeyAcl -Path $keyPath
+    Write-Host "Installed private key from $PrivateKeySource to $keyPath."
+    Write-Host "You may now delete the source key file at $PrivateKeySource."
+}
+else
+{
+    # Chrome Remote Desktop drops transferred files onto the Desktop, and
+    # GitHub downloads App private keys as halide-ci.YYYY-MM-DD.private-key.pem
+    # (or with a duplicate suffix such as " (1)" if multiple are created on the
+    # same date).
+    $desktopDirs = @(
+        [Environment]::GetFolderPath("Desktop"),
+        (Join-Path $env:USERPROFILE "Desktop")
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } | Select-Object -Unique
+
+    $keyPattern = '^halide-ci\.\d{4}-\d{2}-\d{2}[^\\/]*\.private-key[^\\/]*\.pem$'
+    $desktopKeys = @(
+        @(
+            foreach ($dir in $desktopDirs)
+            {
+                Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Name -match $keyPattern }
+            }
+        ) | Sort-Object FullName -Unique | Sort-Object LastWriteTimeUtc -Descending
+    )
+
+    if (Test-Path -LiteralPath $keyPath -PathType Leaf)
+    {
+        Set-PrivateKeyAcl -Path $keyPath
+        Write-Host "Existing private key found at $keyPath."
+        if ($desktopKeys.Count -gt 0)
+        {
+            Write-Warning ("Leaving $($desktopKeys.Count) matching key file(s) on Desktop untouched because $keyPath already exists. " +
+                "Pass -PrivateKeySource `"$($desktopKeys[0].FullName)`" to replace it.")
+        }
+    }
+    elseif ($desktopKeys.Count -gt 0)
+    {
+        $selectedKey = $desktopKeys[0]
+        if ($desktopKeys.Count -gt 1)
+        {
+            $otherNames = ($desktopKeys | Select-Object -Skip 1 | ForEach-Object { $_.Name }) -join ", "
+            Write-Warning "Found multiple halide-ci private keys on Desktop; installing newest ($($selectedKey.Name)). Remaining file(s) left on Desktop: $otherNames"
+        }
+        # Copy rather than Move so NTFS ACLs from Desktop are never carried into SecretsDir.
+        Copy-Item -LiteralPath $selectedKey.FullName -Destination $keyPath -Force
+        if (-not (Test-Path -LiteralPath $keyPath -PathType Leaf) -or (Get-Item -LiteralPath $keyPath).Length -eq 0)
+        {
+            Fail "Failed to copy private key from $($selectedKey.FullName) to $keyPath."
+        }
+        Set-PrivateKeyAcl -Path $keyPath
+        Remove-Item -LiteralPath $selectedKey.FullName -Force
+        Write-Host "Installed private key from Desktop ($($selectedKey.Name)) to $keyPath and removed Desktop copy."
+    }
+}
+
+# Sync the uv-managed Python and virtualenv into a machine-shared StateDir so
+# unprivileged RunnerUser can execute the supervisor without accessing the
+# installing Administrator's user profile.
+$uvPythonDir = Join-Path $StateDir "uv-python"
+$uvVenvDir = Join-Path $StateDir "venv"
+$uvCacheDir = Join-Path $env:TEMP "halide-gpu-runner-uv-cache"
+
+if (-not (Test-Path $StateDir))
+{
+    New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
+}
+
+Write-Host "Syncing lightweight Python supervisor environment into $uvVenvDir..."
+$prevUvPythonInstallDir = $env:UV_PYTHON_INSTALL_DIR
+$prevUvProjectEnv = $env:UV_PROJECT_ENVIRONMENT
+$prevUvCacheDir = $env:UV_CACHE_DIR
+try
+{
+    $env:UV_PYTHON_INSTALL_DIR = $uvPythonDir
+    $env:UV_PROJECT_ENVIRONMENT = $uvVenvDir
+    $env:UV_CACHE_DIR = $uvCacheDir
+    & uv sync --directory $runnersDir --frozen --no-dev --managed-python
+    if ($LASTEXITCODE -ne 0)
+    {
+        Fail "uv sync failed with exit code $LASTEXITCODE"
+    }
+}
+finally
+{
+    $env:UV_PYTHON_INSTALL_DIR = $prevUvPythonInstallDir
+    $env:UV_PROJECT_ENVIRONMENT = $prevUvProjectEnv
+    $env:UV_CACHE_DIR = $prevUvCacheDir
+}
+
+if ($isAdmin)
+{
+    Write-Host "Granting $RunnerUser read/execute access on $StateDir and $runnersDir..."
+    & icacls $StateDir /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "${RunnerUser}:(OI)(CI)RX" | Out-Null
+    if ($LASTEXITCODE -ne 0)
+    {
+        Write-Warning "icacls exited with $LASTEXITCODE; manually verify $RunnerUser can read/execute $StateDir."
+    }
+    & icacls $runnersDir /grant "${RunnerUser}:(OI)(CI)RX" | Out-Null
+    if ($LASTEXITCODE -ne 0)
+    {
+        Write-Warning "icacls exited with $LASTEXITCODE; manually verify $RunnerUser can read $runnersDir."
+    }
 }
 
 ##
@@ -258,19 +424,28 @@ if ($LASTEXITCODE -ne 0)
 ##
 
 $supervisorLauncher = (Resolve-Path (Join-Path $PSScriptRoot "run-supervisor.ps1")).Path
-$keyPath = Join-Path $SecretsDir "github_app_private_key.pem"
 
 if (-not $SkipScheduledTask)
 {
     $taskName = "HalideGPURunnerSupervisor"
-    $taskArgs = @(
+    $taskArgsList = @(
         "-NoProfile",
         "-ExecutionPolicy", "Bypass",
         "-File", "`"$supervisorLauncher`"",
         "-RunnerName", "`"$RunnerName`"",
         "-RunnerDir", "`"$RunnerDir`"",
-        "-PrivateKeyFile", "`"$keyPath`""
-    ) -join " "
+        "-PrivateKeyFile", "`"$keyPath`"",
+        "-StateDir", "`"$StateDir`""
+    )
+    if ($Org)
+    {
+        $taskArgsList += @("-Org", "`"$Org`"")
+    }
+    else
+    {
+        $taskArgsList += "-RepoScoped"
+    }
+    $taskArgs = $taskArgsList -join " "
 
     $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $taskArgs
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $RunnerUser
@@ -300,13 +475,22 @@ if (-not $SkipScheduledTask)
 # Done!
 ##
 
+$orgHint = if ($Org) { " -Org `"$Org`"" } else { " -RepoScoped" }
 Write-Host ""
 Write-Host "Windows GPU runner setup complete!"
 Write-Host "Next steps:"
 Write-Host "  1. Ensure the runner runs under a dedicated unprivileged local user (NOT in Administrators)"
 Write-Host "     with interactive auto-logon enabled (e.g. via Sysinternals Autologon) so Session 1+ starts on boot."
-Write-Host "  2. Place the halide-ci GitHub App PEM key at: $keyPath"
-Write-Host "     and confirm ACLs allow read access ONLY to Administrators and $RunnerUser."
+if (Test-Path -LiteralPath $keyPath -PathType Leaf)
+{
+    Write-Host "  2. Private key is installed at: $keyPath"
+}
+else
+{
+    Write-Host "  2. Place halide-ci.YYYY-MM-DD.private-key.pem on the Desktop and re-run install.ps1,"
+    Write-Host "     or copy it directly to: $keyPath"
+    Write-Host "     and confirm ACLs allow read access ONLY to Administrators, SYSTEM, and $RunnerUser."
+}
 Write-Host "  3. Verify the supervisor manually inside the interactive session:"
-Write-Host "       & `"$supervisorLauncher`" -RunnerName `"$RunnerName`" -RunnerDir `"$RunnerDir`" -PrivateKeyFile `"$keyPath`" -Once"
+Write-Host "       & `"$supervisorLauncher`" -RunnerName `"$RunnerName`" -RunnerDir `"$RunnerDir`" -PrivateKeyFile `"$keyPath`" -StateDir `"$StateDir`"$orgHint -Once"
 Write-Host "  4. Reboot (or run Start-ScheduledTask -TaskName HalideGPURunnerSupervisor) to start persistent operation."

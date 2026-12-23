@@ -9,7 +9,7 @@ These machines exist exclusively for **GPU test execution**: workflows build Hal
 - **Concurrency:** Strictly **1 runner instance per physical GPU host** to guarantee exclusive GPU memory and reproducible performance-test timing.
 - **Ephemeral lifecycle:** A thin Python supervisor (`runners/supervisor/`) runs on the host and loops forever:
   1. Verifies GPU health and NVIDIA driver floor via `nvidia-smi` (exponentially backing off if the GPU is wedged or fallen off the bus, so a broken host never drains queued PRs).
-  2. Authenticates as the `halide-ci` GitHub App (`client_id = Iv23licXRWCliqhA0UNM`, `installation_id = 114824380`) using a host-only PEM key and calls `POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` to mint a single-use `encoded_jit_config` (implicitly `--ephemeral`).
+  2. Authenticates as the `halide-ci` GitHub App (`client_id = Iv23licXRWCliqhA0UNM`, `installation_id = 114824380`) using a host-only PEM key and calls `POST /orgs/{org}/actions/runners/generate-jitconfig` (or `/repos/{owner}/{repo}/...`) to mint a single-use `encoded_jit_config` (implicitly `--ephemeral`).
   3. Launches a fresh, single-job runner:
      - **Linux (`linux-docker`):** `docker run --rm --init --gpus all ... halide-gpu-runner:latest` (container is completely destroyed on exit).
      - **Windows (`windows-native`):** wipes `_work` and the dedicated temp staging directory, launches `run.cmd --jitconfig ...` inside an interactive user session, and wipes `_work` + temp again on exit.
@@ -89,16 +89,15 @@ The supervisor reuses the existing `halide-ci` GitHub App (`client_id = Iv23licX
 
 Grant the App permission for `generate-jitconfig` in the `halide-ci` App settings (and accept the updated permissions on the `halide` org installation):
 
-- **Repository-scoped runners (default: `POST /repos/halide/Halide/actions/runners/generate-jitconfig`):**
+- **Organization-scoped runners (default: `--org halide` -> `POST /orgs/halide/actions/runners/generate-jitconfig`):**
+  - Requires **Organization permissions -> Self-hosted runners: Read and write** (avoids granting broader repository `Administration: write`).
+  - Scope the `halide` org's **Default** runner group (`runner_group_id = 1`, or a dedicated group configured via `HALIDE_RUNNER_GROUP_ID`) exclusively to **`halide/Halide`**.
+- **Repository-scoped runners (optional: clear `HALIDE_RUNNER_ORG` / pass `-Org ""` -> `POST /repos/halide/Halide/actions/runners/generate-jitconfig`):**
   - Requires **Repository permissions -> Administration: Read and write** (GitHub maps repository-level self-hosted runner endpoints to the repository `Administration` permission).
-- **Organization-scoped runners (optional: `--org halide` -> `POST /orgs/halide/actions/runners/generate-jitconfig`):**
-  - Requires **Organization permissions -> Self-hosted runners: Read and write** (avoids granting broader repository `Administration: write` if you prefer org-level runners restricted to `halide/Halide` via a dedicated runner group).
-  - If switching to org scope, set `HALIDE_RUNNER_ORG=halide` and `HALIDE_RUNNER_GROUP_ID=<group-id>` in `/etc/halide-gpu-runner/runner.env` (Linux) or pass `-Org halide` (Windows).
 
 ### 3. Runner Group & Labels
 
-- Repository-level runners default to `runner_group_id = 1` (the built-in Default group).
-- If using organization-level runners, create a dedicated runner group restricted **only** to `halide/Halide` and configure `HALIDE_RUNNER_GROUP_ID` accordingly.
+- Scope the `halide` org's runner group (`runner_group_id = 1` by default) exclusively to **`halide/Halide`** so no other repository in the organization can dispatch jobs to these GPU machines.
 
 ### 4. Credential Boundary
 
@@ -225,9 +224,10 @@ Because Windows **Session 0** (Windows Services and non-interactive S4U schedule
    powercfg /change hibernate-timeout-ac 0
    ```
 
-### 3. Clone `halide/build_bot` and Run `install.ps1`
+### 3. Transfer the Private Key, Download `halide/build_bot`, and Run `install.ps1`
 
-Open an elevated PowerShell (as Administrator):
+1. Transfer the `halide-ci` GitHub App PEM key (`halide-ci.YYYY-MM-DD.private-key.pem`) onto the Desktop (Chrome Remote Desktop drops file transfers there automatically). `install.ps1` will detect it, copy it to `C:\halide-runner-secrets\github_app_private_key.pem` with restricted ACLs, and remove the Desktop copy.
+2. Open an elevated PowerShell (as Administrator):
 
 ```powershell
 # Download build_bot (git is not required on the runner; use a zip download or git if temporarily present)
@@ -244,16 +244,16 @@ cd C:\halide-build-bot\runners\windows
 `install.ps1`:
 - Checks `nvidia-smi` and verifies driver version `>= 576.02`
 - Disables Windows Error Reporting crash dialogs (`DontShowUI = 1` in HKCU and HKLM)
-- Installs `Microsoft.VCRedist.2015+.x64` and `Kitware.CMake` via `winget`
+- Installs `Microsoft.VCRedist.2015+.x64` and `Kitware.CMake` via `winget`, ensuring `C:\Program Files\CMake\bin` (`ctest`) is on the Machine `PATH`
 - Installs `uv` into `C:\Program Files\uv`
 - Downloads `actions/runner` Windows x64, verifies its SHA-256 checksum, and extracts it to `C:\actions-runner`
-- Creates `C:\halide-runner-secrets` with ACLs restricted to `Administrators`, `SYSTEM`, and `halide-runner`
-- Syncs the lightweight supervisor environment in `C:\halide-build-bot\runners`
-- Registers the interactive logon Scheduled Task `HalideGPURunnerSupervisor` (`LogonType = Interactive`, `RunLevel = Limited`)
+- Creates `C:\halide-runner-secrets` with ACLs restricted to `Administrators`, `SYSTEM`, and `halide-runner`, and automatically installs any `halide-ci.YYYY-MM-DD.private-key*.pem` found on the Desktop (removing the Desktop copy afterwards)
+- Syncs a `uv`-managed Python and lightweight supervisor virtualenv into machine-shared `C:\ProgramData\halide-gpu-runner` with read/execute ACLs for `halide-runner`
+- Registers the interactive logon Scheduled Task `HalideGPURunnerSupervisor` (`LogonType = Interactive`, `RunLevel = Limited`, org-scoped `-Org halide` by default)
 
-### 4. Place the `halide-ci` Private Key and Verify
+### 4. Verify and Start
 
-1. Copy `github_app_private_key.pem` to `C:\halide-runner-secrets\github_app_private_key.pem` and verify ACLs:
+1. Confirm `C:\halide-runner-secrets\github_app_private_key.pem` is in place with restricted ACLs:
    ```powershell
    icacls C:\halide-runner-secrets\github_app_private_key.pem
    ```
