@@ -8,7 +8,8 @@
     dependencies required to download pre-built Halide_GPUTests bundles and
     run ctest:
       - Disables AC sleep, hibernation, monitor timeout, and WER crash dialogs;
-        enables Windows long paths and OpenSSH Server (PowerShell default shell)
+        enables Windows long paths, Graphics Tools (D3D12 debug layer), and
+        OpenSSH Server (PowerShell default shell)
       - Creates the unprivileged local runner user (default: halide-runner) if
         absent and configures encrypted interactive auto-logon via Sysinternals
         Autologon64.exe
@@ -381,6 +382,30 @@ if ($isAdmin)
     }
     Set-ItemProperty -Path $oobePolicyKey -Name "DisablePrivacyExperience" -Value 1 -Type DWord
     Write-Host "Disabled first-logon privacy prompt (DisablePrivacyExperience = 1)."
+
+    # D3D12 Target::Debug tests (e.g. correctness_gpu_object_lifetime_*) call
+    # D3D12GetDebugInterface, which requires d3d12SDKLayers.dll from the
+    # Windows Graphics Tools optional capability.
+    $d3d12DebugDll = Join-Path $env:SystemRoot "System32\d3d12SDKLayers.dll"
+    if (Test-Path -LiteralPath $d3d12DebugDll -PathType Leaf)
+    {
+        Write-Host "Windows Graphics Tools (d3d12SDKLayers.dll) is already installed."
+    }
+    else
+    {
+        Write-Host "Installing Windows Graphics Tools (D3D12 debug layer)..."
+        $gfxCap = Get-WindowsCapability -Online -Name "Tools.Graphics.DirectX*" | Select-Object -First 1
+        if (-not $gfxCap)
+        {
+            Write-Warning "Tools.Graphics.DirectX Windows capability was not found; D3D12 debug tests may fail."
+        }
+        elseif ($gfxCap.State -ne "Installed")
+        {
+            Write-Host "Installing Windows capability $($gfxCap.Name)..."
+            Add-WindowsCapability -Online -Name $gfxCap.Name | Out-Null
+            Write-Host "Installed Windows Graphics Tools ($($gfxCap.Name))."
+        }
+    }
 
     if (-not $SkipOpenSSH)
     {
