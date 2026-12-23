@@ -246,7 +246,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\build_bot\runners\windows
 - Disables AC sleep, hibernation, and display sleep (`powercfg`), disables Windows Error Reporting crash dialogs (`DontShowUI = 1` in HKCU and HKLM), enables Windows long paths (`LongPathsEnabled = 1`), and installs/enables OpenSSH Server (`sshd`, port 22 firewall rule, PowerShell default shell; opt out with `-SkipOpenSSH`)
 - Installs `Microsoft.VCRedist.2015+.x64` and `Kitware.CMake` via `winget`, ensuring `C:\Program Files\CMake\bin` (`ctest`) is on the Machine `PATH`
 - Installs `uv` into `C:\Program Files\uv`
-- Downloads `actions/runner` Windows x64, verifies its SHA-256 checksum, and extracts it to `C:\actions-runner`
+- Downloads `actions/runner` Windows x64, verifies its SHA-256 checksum, extracts it to `C:\actions-runner`, and adds a Windows Defender exclusion for `C:\actions-runner` to prevent real-time scanning stalls on freshly extracted test bundles (opt out with `-SkipDefenderExclusion`)
 - Creates `C:\halide-runner-secrets` with ACLs restricted to `Administrators`, `SYSTEM`, and `halide-runner`, and automatically installs any `halide-ci.YYYY-MM-DD*.private-key*.pem` found on the Desktop (removing the Desktop copy afterwards)
 - Syncs a `uv`-managed Python and lightweight supervisor virtualenv into machine-shared `C:\ProgramData\halide-gpu-runner` with read/execute ACLs for `halide-runner`
 - Registers the interactive logon Scheduled Task `HalideGPURunnerSupervisor` (`LogonType = Interactive`, `RunLevel = Limited`, org-scoped `-Org halide` by default)

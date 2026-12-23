@@ -39,6 +39,7 @@ param(
     [string]$RunnerSha256 = "f9db00513c1fd98332b2a58c3a4ddc9598074e90f729f465c71a3057048ec54d",
     [string]$MinDriverVersion = "576.02",
     [switch]$SkipOpenSSH,
+    [switch]$SkipDefenderExclusion,
     [switch]$SkipAutoLogon,
     [switch]$SkipScheduledTask
 )
@@ -608,6 +609,19 @@ if ($isAdmin)
     if ($LASTEXITCODE -ne 0)
     {
         Write-Warning "icacls exited with $LASTEXITCODE; manually verify $RunnerUser can write to $RunnerDir."
+    }
+
+    if (-not $SkipDefenderExclusion -and (Get-Command Add-MpPreference -ErrorAction SilentlyContinue))
+    {
+        try
+        {
+            Write-Host "Adding Windows Defender exclusion for $RunnerDir..."
+            Add-MpPreference -ExclusionPath $RunnerDir -ErrorAction Stop
+        }
+        catch
+        {
+            Write-Warning "Failed to add Windows Defender exclusion for ${RunnerDir}: $($_.Exception.Message)"
+        }
     }
 }
 
