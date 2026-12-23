@@ -4,19 +4,25 @@
     (e.g. win-worker-3 -> win-gpu-3, win-worker-4 -> win-gpu-4).
 
 .DESCRIPTION
-    Installs ONLY the minimal runtime dependencies required to download
-    pre-built Halide_GPUTests bundles and run ctest:
-      - Microsoft Visual C++ 2022 Redistributable (x64)
-      - Minimal CMake (for ctest)
-      - uv (to run the lightweight Python supervisor)
-      - Official GitHub Actions runner (with SHA-256 verification)
+    Provisions a fresh Windows host end-to-end with ONLY the minimal runtime
+    dependencies required to download pre-built Halide_GPUTests bundles and
+    run ctest:
+      - Disables AC sleep, hibernation, monitor timeout, and WER crash dialogs
+      - Creates the unprivileged local runner user (default: halide-runner) if
+        absent and configures encrypted interactive auto-logon via Sysinternals
+        Autologon64.exe
+      - Installs Microsoft Visual C++ 2022 Redistributable (x64) and minimal
+        CMake (for ctest) via winget
+      - Installs uv and syncs the lightweight Python supervisor into a
+        machine-shared directory (C:\ProgramData\halide-gpu-runner)
+      - Installs the official GitHub Actions runner (with SHA-256 verification)
+      - Auto-installs halide-ci.YYYY-MM-DD*.private-key*.pem from the Desktop
+        with restricted ACLs
+      - Registers an interactive logon Scheduled Task (never Windows Session 0)
+        so D3D12, Vulkan, and OpenCL GPU adapters enumerate reliably
 
     No compilers, Visual Studio, LLVM, vcpkg, Python test stack, or Halide
     source checkout are installed.
-
-    Configures a logon Scheduled Task running in an INTERACTIVE user session
-    (never Windows Session 0) so D3D12, Vulkan, and OpenCL GPU adapters
-    enumerate reliably.
 #>
 
 [CmdletBinding()]
@@ -25,12 +31,13 @@ param(
     [string]$RunnerDir = "C:\actions-runner",
     [string]$SecretsDir = "C:\halide-runner-secrets",
     [string]$StateDir = "C:\ProgramData\halide-gpu-runner",
-    [string]$RunnerUser = "$env:COMPUTERNAME\$env:USERNAME",
+    [string]$RunnerUser = "$env:COMPUTERNAME\halide-runner",
     [string]$Org = "halide",
     [string]$PrivateKeySource = "",
     [string]$RunnerVersion = "2.339.1",
     [string]$RunnerSha256 = "f9db00513c1fd98332b2a58c3a4ddc9598074e90f729f465c71a3057048ec54d",
     [string]$MinDriverVersion = "576.02",
+    [switch]$SkipAutoLogon,
     [switch]$SkipScheduledTask
 )
 
@@ -64,20 +71,86 @@ function Compare-DriverVersion([string]$Actual, [string]$Minimum)
     return 0
 }
 
+function New-RandomRunnerPassword([int]$Length = 32)
+{
+    # Use shell-safe characters covering all four Windows password complexity classes.
+    $upper = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+    $lower = "abcdefghijkmnopqrstuvwxyz"
+    $digits = "23456789"
+    $symbols = "-_"
+    $all = $upper + $lower + $digits + $symbols
+
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try
+    {
+        function Get-RandomInt([int]$MaxExclusive)
+        {
+            $bytes = New-Object byte[] 4
+            $maxU = [uint32]$MaxExclusive
+            $limit = [uint32]([uint32]::MaxValue - ([uint32]::MaxValue % $maxU))
+            do
+            {
+                $rng.GetBytes($bytes)
+                $val = [BitConverter]::ToUInt32($bytes, 0)
+            } while ($val -ge $limit)
+            return [int]($val % $maxU)
+        }
+
+        $chars = New-Object System.Collections.Generic.List[char]
+        $chars.Add($upper[(Get-RandomInt $upper.Length)])
+        $chars.Add($lower[(Get-RandomInt $lower.Length)])
+        $chars.Add($digits[(Get-RandomInt $digits.Length)])
+        $chars.Add($symbols[(Get-RandomInt $symbols.Length)])
+        while ($chars.Count -lt $Length)
+        {
+            $chars.Add($all[(Get-RandomInt $all.Length)])
+        }
+
+        # Fisher-Yates shuffle
+        for ($i = $chars.Count - 1; $i -gt 0; $i--)
+        {
+            $j = Get-RandomInt ($i + 1)
+            $tmp = $chars[$i]
+            $chars[$i] = $chars[$j]
+            $chars[$j] = $tmp
+        }
+        return -join $chars
+    }
+    finally
+    {
+        $rng.Dispose()
+    }
+}
+
+function ConvertFrom-SecureStringToPlainText([Security.SecureString]$Secure)
+{
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
+    try
+    {
+        return [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+    }
+    finally
+    {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+    }
+}
+
 Set-Location $PSScriptRoot
 $runnersDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $isAdmin = Test-IsAdministrator
 
-if ($isAdmin)
+if ($RunnerUser -notmatch "\\")
 {
-    try
-    {
-        $null = ([System.Security.Principal.NTAccount]$RunnerUser).Translate([System.Security.Principal.SecurityIdentifier])
-    }
-    catch
-    {
-        Fail "RunnerUser '$RunnerUser' does not exist or could not be resolved. Create the local user first before running install.ps1."
-    }
+    $RunnerUser = "$env:COMPUTERNAME\$RunnerUser"
+}
+$userParts = $RunnerUser -split "\\", 2
+$runnerUserDomain = $userParts[0]
+$runnerUserName = $userParts[1]
+$isLocalRunnerUser = ($runnerUserDomain -eq "." -or $runnerUserDomain -ieq $env:COMPUTERNAME)
+if ($isLocalRunnerUser)
+{
+    $RunnerUser = "$env:COMPUTERNAME\$runnerUserName"
+    $runnerUserDomain = $env:COMPUTERNAME
 }
 
 ##
@@ -109,8 +182,164 @@ if ((Compare-DriverVersion -Actual $driverVersion -Minimum $MinDriverVersion) -l
 Write-Host "Detected healthy NVIDIA GPU with driver $driverVersion."
 
 ##
-# 2. Disable Windows Error Reporting crash dialogs
+# 2. Configure unprivileged runner account, interactive auto-logon, power
+#    management, and Windows Error Reporting
 ##
+
+$generatedRunnerPassword = $null
+
+if ($isAdmin)
+{
+    if ($isLocalRunnerUser)
+    {
+        $existingUser = Get-LocalUser -Name $runnerUserName -ErrorAction SilentlyContinue
+        if (-not $existingUser)
+        {
+            Write-Host "Creating unprivileged local user '$RunnerUser'..."
+            $generatedRunnerPassword = New-RandomRunnerPassword
+            $securePassword = ConvertTo-SecureString -String $generatedRunnerPassword -AsPlainText -Force
+            New-LocalUser `
+                -Name $runnerUserName `
+                -Password $securePassword `
+                -FullName "Halide GPU Runner" `
+                -Description "Unprivileged local account for Halide ephemeral self-hosted GPU runner" `
+                -PasswordNeverExpires `
+                -UserMayNotChangePassword | Out-Null
+            Write-Host "Created local user '$RunnerUser'."
+        }
+        else
+        {
+            Write-Host "Local user '$RunnerUser' already exists."
+        }
+
+        try
+        {
+            Add-LocalGroupMember -Group "Users" -Member $runnerUserName -ErrorAction Stop
+        }
+        catch
+        {
+            if ($_.FullyQualifiedErrorId -notmatch "MemberExists" -and $_.Exception.Message -notmatch "already a member")
+            {
+                throw
+            }
+        }
+
+        if (-not $SkipScheduledTask)
+        {
+            try
+            {
+                $adminMembers = Get-LocalGroupMember -Group "Administrators" -ErrorAction Stop
+                if ($adminMembers | Where-Object { $_.Name -ieq $RunnerUser })
+                {
+                    Write-Warning "RunnerUser '$RunnerUser' is a member of Administrators; a dedicated unprivileged account (such as halide-runner) is strongly recommended."
+                }
+            }
+            catch
+            {
+                # Get-LocalGroupMember can fail on Windows PowerShell 5.1 when unrelated unresolved SIDs exist in Administrators.
+            }
+        }
+    }
+
+    try
+    {
+        $null = ([System.Security.Principal.NTAccount]$RunnerUser).Translate([System.Security.Principal.SecurityIdentifier])
+    }
+    catch
+    {
+        Fail "RunnerUser '$RunnerUser' does not exist or could not be resolved."
+    }
+
+    if ($isLocalRunnerUser -and -not $SkipScheduledTask -and -not $SkipAutoLogon)
+    {
+        $winlogonKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
+        $winlogonProps = Get-ItemProperty -Path $winlogonKey -ErrorAction SilentlyContinue
+        $autoLogonMatches = (
+            $winlogonProps -and
+            "$($winlogonProps.AutoAdminLogon)" -eq "1" -and
+            "$($winlogonProps.DefaultUserName)" -ieq $runnerUserName
+        )
+
+        if ($null -eq $generatedRunnerPassword -and $autoLogonMatches)
+        {
+            Write-Host "Interactive auto-logon is already configured for '$RunnerUser'."
+        }
+        else
+        {
+            $autoLogonPassword = $generatedRunnerPassword
+            if ($null -eq $autoLogonPassword)
+            {
+                $promptSecure = Read-Host -AsSecureString "Enter password for existing local user '$RunnerUser' to configure Sysinternals Autologon"
+                $autoLogonPassword = ConvertFrom-SecureStringToPlainText -Secure $promptSecure
+            }
+
+            $autoLogonTempDir = Join-Path $env:TEMP ("halide-autologon-" + [Guid]::NewGuid().ToString("N"))
+            $autoLogonZip = Join-Path $autoLogonTempDir "AutoLogon.zip"
+            try
+            {
+                New-Item -ItemType Directory -Path $autoLogonTempDir -Force | Out-Null
+                Write-Host "Downloading Sysinternals Autologon to configure encrypted interactive auto-logon..."
+                Invoke-WebRequest -Uri "https://download.sysinternals.com/files/AutoLogon.zip" -OutFile $autoLogonZip -UseBasicParsing
+                Expand-Archive -Path $autoLogonZip -DestinationPath $autoLogonTempDir -Force
+
+                $autoLogonExe = Join-Path $autoLogonTempDir "Autologon64.exe"
+                if (-not (Test-Path -LiteralPath $autoLogonExe -PathType Leaf))
+                {
+                    Fail "Expected Autologon64.exe inside AutoLogon.zip, but it was not found."
+                }
+
+                $sig = Get-AuthenticodeSignature -FilePath $autoLogonExe
+                if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "CN=Microsoft Corporation")
+                {
+                    Fail "Authenticode signature check failed for Autologon64.exe (status=$($sig.Status), subject=$($sig.SignerCertificate.Subject))."
+                }
+
+                $eulaKey = "HKCU:\Software\Sysinternals\Autologon"
+                if (-not (Test-Path $eulaKey))
+                {
+                    New-Item -Path $eulaKey -Force | Out-Null
+                }
+                Set-ItemProperty -Path $eulaKey -Name "EulaAccepted" -Value 1 -Type DWord
+
+                $escapedPassword = '"' + ($autoLogonPassword -replace '"', '\"') + '"'
+                $proc = Start-Process -FilePath $autoLogonExe `
+                    -ArgumentList @($runnerUserName, $runnerUserDomain, $escapedPassword) `
+                    -Wait -PassThru -NoNewWindow
+                if ($proc.ExitCode -ne 0)
+                {
+                    Fail "Autologon64.exe failed with exit code $($proc.ExitCode)."
+                }
+
+                $updatedWinlogon = Get-ItemProperty -Path $winlogonKey -ErrorAction SilentlyContinue
+                if (-not ($updatedWinlogon -and "$($updatedWinlogon.AutoAdminLogon)" -eq "1" -and "$($updatedWinlogon.DefaultUserName)" -ieq $runnerUserName))
+                {
+                    Fail "Autologon64.exe exited 0, but AutoAdminLogon was not enabled for '$runnerUserName' in $winlogonKey."
+                }
+                Write-Host "Configured LSA-encrypted interactive auto-logon for '$RunnerUser'."
+            }
+            finally
+            {
+                $autoLogonPassword = $null
+                $generatedRunnerPassword = $null
+                Remove-Item -LiteralPath $autoLogonTempDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    Write-Host "Disabling AC sleep, hibernation, and display sleep via powercfg..."
+    foreach ($powerSetting in @("standby-timeout-ac", "hibernate-timeout-ac", "monitor-timeout-ac"))
+    {
+        & powercfg /change $powerSetting 0
+        if ($LASTEXITCODE -ne 0)
+        {
+            Write-Warning "powercfg /change $powerSetting 0 exited with $LASTEXITCODE; verify power settings manually."
+        }
+    }
+}
+else
+{
+    Write-Warning "Not running elevated; skipping local user creation, auto-logon, and powercfg configuration."
+}
 
 $hkcuWer = "HKCU:\Software\Microsoft\Windows\Windows Error Reporting"
 if (-not (Test-Path $hkcuWer))
@@ -478,19 +707,25 @@ if (-not $SkipScheduledTask)
 $orgHint = if ($Org) { " -Org `"$Org`"" } else { " -RepoScoped" }
 Write-Host ""
 Write-Host "Windows GPU runner setup complete!"
-Write-Host "Next steps:"
-Write-Host "  1. Ensure the runner runs under a dedicated unprivileged local user (NOT in Administrators)"
-Write-Host "     with interactive auto-logon enabled (e.g. via Sysinternals Autologon) so Session 1+ starts on boot."
+Write-Host "Summary / next steps:"
 if (Test-Path -LiteralPath $keyPath -PathType Leaf)
 {
-    Write-Host "  2. Private key is installed at: $keyPath"
+    Write-Host "  1. Private key is installed at: $keyPath"
 }
 else
 {
-    Write-Host "  2. Place halide-ci.YYYY-MM-DD.private-key.pem on the Desktop and re-run install.ps1,"
+    Write-Host "  1. Place halide-ci.YYYY-MM-DD.private-key.pem on the Desktop and re-run install.ps1,"
     Write-Host "     or copy it directly to: $keyPath"
     Write-Host "     and confirm ACLs allow read access ONLY to Administrators, SYSTEM, and $RunnerUser."
 }
-Write-Host "  3. Verify the supervisor manually inside the interactive session:"
-Write-Host "       & `"$supervisorLauncher`" -RunnerName `"$RunnerName`" -RunnerDir `"$RunnerDir`" -PrivateKeyFile `"$keyPath`" -StateDir `"$StateDir`"$orgHint -Once"
-Write-Host "  4. Reboot (or run Start-ScheduledTask -TaskName HalideGPURunnerSupervisor) to start persistent operation."
+if ($SkipScheduledTask)
+{
+    Write-Host "  2. Smoke-test the supervisor manually inside an interactive session:"
+    Write-Host "       & `"$supervisorLauncher`" -RunnerName `"$RunnerName`" -RunnerDir `"$RunnerDir`" -PrivateKeyFile `"$keyPath`" -StateDir `"$StateDir`"$orgHint -Once"
+}
+else
+{
+    Write-Host "  2. Reboot to auto-log into '$RunnerUser' (Session 1+) and start HalideGPURunnerSupervisor automatically."
+    Write-Host "     (To smoke-test manually inside '$RunnerUser''s interactive session first:)"
+    Write-Host "       & `"$supervisorLauncher`" -RunnerName `"$RunnerName`" -RunnerDir `"$RunnerDir`" -PrivateKeyFile `"$keyPath`" -StateDir `"$StateDir`"$orgHint -Once"
+}

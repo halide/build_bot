@@ -207,27 +207,12 @@ When GitHub requires a newer `actions/runner` version:
    nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
    ```
 
-### 2. Create a Dedicated Unprivileged Local User with Auto-Logon
+### 2. Transfer the Private Key, Download `halide/build_bot`, and Run `install.ps1`
 
-Because Windows **Session 0** (Windows Services and non-interactive S4U scheduled tasks) isolates processes from WDDM graphics adapters, D3D12, Vulkan, and OpenCL GPU tests **must** run inside an **interactive desktop logon session (Session 1+)**.
+Because Windows **Session 0** (Windows Services and non-interactive S4U scheduled tasks) isolates processes from WDDM graphics adapters, D3D12, Vulkan, and OpenCL GPU tests **must** run inside an **interactive desktop logon session (Session 1+)**. `install.ps1` automates creating the unprivileged `halide-runner` local account, configuring LSA-encrypted interactive auto-logon via Sysinternals `Autologon64.exe`, disabling AC sleep/hibernation/display-off (`powercfg`), and registering the interactive Scheduled Task.
 
-1. Open an elevated PowerShell and create an unprivileged local user (do **not** add it to `Administrators`):
-   ```powershell
-   $password = Read-Host -AsSecureString "Enter password for local halide-runner account"
-   New-LocalUser -Name "halide-runner" -Password $password -FullName "Halide GPU Runner" -PasswordNeverExpires
-   Add-LocalGroupMember -Group "Users" -Member "halide-runner"
-   ```
-2. Configure interactive auto-logon for `halide-runner` using **Sysinternals Autologon** (`Autologon64.exe` from Microsoft Learn — stores credentials encrypted as an LSA secret rather than plaintext in the registry) so the machine automatically logs into Session 1 after every reboot.
-3. Disable sleep/hibernation and display-off GPU power-down:
-   ```powershell
-   powercfg /change standby-timeout-ac 0
-   powercfg /change hibernate-timeout-ac 0
-   ```
-
-### 3. Transfer the Private Key, Download `halide/build_bot`, and Run `install.ps1`
-
-1. Transfer the `halide-ci` GitHub App PEM key (`halide-ci.YYYY-MM-DD.private-key.pem`) onto the Desktop (Chrome Remote Desktop drops file transfers there automatically). `install.ps1` will detect it, copy it to `C:\halide-runner-secrets\github_app_private_key.pem` with restricted ACLs, and remove the Desktop copy.
-2. Open an elevated PowerShell (as Administrator):
+1. Transfer the `halide-ci` GitHub App PEM key (`halide-ci.YYYY-MM-DD.private-key.pem`) onto the admin user's Desktop (Chrome Remote Desktop drops file transfers there automatically). `install.ps1` will detect it, copy it to `C:\halide-runner-secrets\github_app_private_key.pem` with restricted ACLs, and remove the Desktop copy.
+2. Open an elevated PowerShell (as your local admin account):
 
 ```powershell
 # Download build_bot (git is not required on the runner; use a zip download or git if temporarily present)
@@ -236,41 +221,30 @@ Expand-Archive -Path "C:\build_bot.zip" -DestinationPath "C:\" -Force
 Rename-Item "C:\build_bot-master" "C:\halide-build-bot"
 Remove-Item "C:\build_bot.zip"
 
-cd C:\halide-build-bot\runners\windows
-.\install.ps1 -RunnerName "win-gpu-3" -RunnerUser "$env:COMPUTERNAME\halide-runner"
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\halide-build-bot\runners\windows\install.ps1 -RunnerName "win-gpu-3"
 # Use -RunnerName "win-gpu-4" on win-worker-4
 ```
 
 `install.ps1`:
 - Checks `nvidia-smi` and verifies driver version `>= 576.02`
-- Disables Windows Error Reporting crash dialogs (`DontShowUI = 1` in HKCU and HKLM)
+- Creates the unprivileged local user `halide-runner` (in `Users` only, **not** `Administrators`) with a random password if it does not already exist, and configures LSA-encrypted interactive auto-logon via Microsoft-signed Sysinternals `Autologon64.exe`
+- Disables AC sleep, hibernation, and display sleep (`powercfg`) as well as Windows Error Reporting crash dialogs (`DontShowUI = 1` in HKCU and HKLM)
 - Installs `Microsoft.VCRedist.2015+.x64` and `Kitware.CMake` via `winget`, ensuring `C:\Program Files\CMake\bin` (`ctest`) is on the Machine `PATH`
 - Installs `uv` into `C:\Program Files\uv`
 - Downloads `actions/runner` Windows x64, verifies its SHA-256 checksum, and extracts it to `C:\actions-runner`
-- Creates `C:\halide-runner-secrets` with ACLs restricted to `Administrators`, `SYSTEM`, and `halide-runner`, and automatically installs any `halide-ci.YYYY-MM-DD.private-key*.pem` found on the Desktop (removing the Desktop copy afterwards)
+- Creates `C:\halide-runner-secrets` with ACLs restricted to `Administrators`, `SYSTEM`, and `halide-runner`, and automatically installs any `halide-ci.YYYY-MM-DD*.private-key*.pem` found on the Desktop (removing the Desktop copy afterwards)
 - Syncs a `uv`-managed Python and lightweight supervisor virtualenv into machine-shared `C:\ProgramData\halide-gpu-runner` with read/execute ACLs for `halide-runner`
 - Registers the interactive logon Scheduled Task `HalideGPURunnerSupervisor` (`LogonType = Interactive`, `RunLevel = Limited`, org-scoped `-Org halide` by default)
 
-### 4. Verify and Start
+### 3. Reboot and Verify
 
-1. Confirm `C:\halide-runner-secrets\github_app_private_key.pem` is in place with restricted ACLs:
-   ```powershell
-   icacls C:\halide-runner-secrets\github_app_private_key.pem
-   ```
-2. Sign in interactively as `halide-runner` (or reboot to verify auto-logon works) and smoke-test a single cycle:
+1. Reboot the machine. Windows will auto-log into `halide-runner` (Session 1+) and start `HalideGPURunnerSupervisor` automatically.
+2. Confirm `win-gpu-3-xxxxxxxx` registers in GitHub Actions with labels `self-hosted`, `windows`, `x64`, `gpu`, `nvidia`, `d3d12`, `vulkan`.
+3. *(Optional)* To smoke-test a single cycle manually inside `halide-runner`'s interactive session:
    ```powershell
    C:\halide-build-bot\runners\windows\run-supervisor.ps1 `
      -RunnerName "win-gpu-3" `
      -Once
-   ```
-3. Confirm:
-   - Session ID is `>= 1` (not `0`)
-   - `ctest --version` succeeds
-   - `nvidia-smi` passes
-   - `win-gpu-3-xxxxxxxx` registers in GitHub Actions with labels `self-hosted`, `windows`, `x64`, `gpu`, `nvidia`, `d3d12`, `vulkan`
-4. Start the persistent scheduled task (or reboot to verify auto-start on boot):
-   ```powershell
-   Start-ScheduledTask -TaskName "HalideGPURunnerSupervisor"
    ```
 
 ---
