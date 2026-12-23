@@ -7,7 +7,8 @@
     Provisions a fresh Windows host end-to-end with ONLY the minimal runtime
     dependencies required to download pre-built Halide_GPUTests bundles and
     run ctest:
-      - Disables AC sleep, hibernation, monitor timeout, and WER crash dialogs
+      - Disables AC sleep, hibernation, monitor timeout, and WER crash dialogs;
+        enables Windows long paths and OpenSSH Server (PowerShell default shell)
       - Creates the unprivileged local runner user (default: halide-runner) if
         absent and configures encrypted interactive auto-logon via Sysinternals
         Autologon64.exe
@@ -37,6 +38,7 @@ param(
     [string]$RunnerVersion = "2.339.1",
     [string]$RunnerSha256 = "f9db00513c1fd98332b2a58c3a4ddc9598074e90f729f465c71a3057048ec54d",
     [string]$MinDriverVersion = "576.02",
+    [switch]$SkipOpenSSH,
     [switch]$SkipAutoLogon,
     [switch]$SkipScheduledTask
 )
@@ -363,6 +365,60 @@ if ($isAdmin)
     }
     Set-ItemProperty -Path $hklmWer -Name "DontShowUI" -Value 1 -Type DWord
     Write-Host "Disabled Windows Error Reporting crash dialogs (Local Machine)."
+
+    $fsKey = "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem"
+    if (Test-Path $fsKey)
+    {
+        Set-ItemProperty -Path $fsKey -Name "LongPathsEnabled" -Value 1 -Type DWord
+        Write-Host "Enabled Windows long paths (LongPathsEnabled = 1)."
+    }
+
+    if (-not $SkipOpenSSH)
+    {
+        Write-Host "Enabling OpenSSH Server..."
+        $sshCap = Get-WindowsCapability -Online -Name "OpenSSH.Server*" | Select-Object -First 1
+        if (-not $sshCap)
+        {
+            Write-Warning "OpenSSH.Server Windows capability was not found; skipping OpenSSH setup."
+        }
+        else
+        {
+            if ($sshCap.State -ne "Installed")
+            {
+                Write-Host "Installing Windows capability $($sshCap.Name)..."
+                Add-WindowsCapability -Online -Name $sshCap.Name | Out-Null
+            }
+
+            $openSshKey = "HKLM:\SOFTWARE\OpenSSH"
+            if (-not (Test-Path $openSshKey))
+            {
+                New-Item -Path $openSshKey -Force | Out-Null
+            }
+            Set-ItemProperty -Path $openSshKey -Name "DefaultShell" `
+                -Value "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -Type String
+
+            Set-Service -Name sshd -StartupType Automatic
+            Start-Service -Name sshd
+
+            $sshRule = Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue
+            if (-not $sshRule)
+            {
+                New-NetFirewallRule `
+                    -Name "OpenSSH-Server-In-TCP" `
+                    -DisplayName "OpenSSH Server (sshd)" `
+                    -Enabled True `
+                    -Direction Inbound `
+                    -Protocol TCP `
+                    -Action Allow `
+                    -LocalPort 22 | Out-Null
+            }
+            elseif ($sshRule.Enabled -ne "True")
+            {
+                Enable-NetFirewallRule -Name "OpenSSH-Server-In-TCP" | Out-Null
+            }
+            Write-Host "Enabled OpenSSH Server (sshd running, port 22 open, default shell PowerShell)."
+        }
+    }
 }
 
 ##
@@ -371,8 +427,9 @@ if ($isAdmin)
 
 Write-Host "Installing minimal runtime dependencies via winget..."
 & winget import (Join-Path $PSScriptRoot "winget-packages.json") `
-    --accept-package-agreements --accept-source-agreements
-if ($LASTEXITCODE -ne 0)
+    --no-upgrade --accept-package-agreements --accept-source-agreements
+# -1978335189 (0x8A15002B) = APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE (already installed)
+if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne -1978335189)
 {
     Fail "winget import failed with exit code $LASTEXITCODE"
 }
@@ -462,35 +519,49 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue))
 # 5. Download and verify official actions/runner Windows x64 archive
 ##
 
-$archiveName = "actions-runner-win-x64-$RunnerVersion.zip"
-$archiveUrl = "https://github.com/actions/runner/releases/download/v$RunnerVersion/$archiveName"
-$tempZip = Join-Path $env:TEMP $archiveName
+$runnerVersionMarker = Join-Path $RunnerDir ".halide-runner-version"
+$installedRunnerVersion = if (Test-Path -LiteralPath $runnerVersionMarker -PathType Leaf) {
+    (Get-Content -LiteralPath $runnerVersionMarker -Raw).Trim()
+} else { "" }
 
-Write-Host "Downloading GitHub Actions runner v$RunnerVersion..."
-Invoke-WebRequest -Uri $archiveUrl -OutFile $tempZip -UseBasicParsing
-
-Write-Host "Verifying SHA-256 checksum for $archiveName..."
-$actualHash = (Get-FileHash -Path $tempZip -Algorithm SHA256).Hash.ToLowerInvariant()
-$expectedHash = $RunnerSha256.ToLowerInvariant()
-if ($actualHash -ne $expectedHash)
+if ((Test-Path -LiteralPath (Join-Path $RunnerDir "run.cmd") -PathType Leaf) -and $installedRunnerVersion -eq $RunnerVersion)
 {
-    Remove-Item -Force -ErrorAction SilentlyContinue $tempZip
-    Fail "SHA-256 mismatch for $archiveName! Expected $expectedHash, got $actualHash."
+    Write-Host "GitHub Actions runner v$RunnerVersion is already installed in $RunnerDir."
 }
-Write-Host "SHA-256 verified: $actualHash"
-
-if (-not (Test-Path $RunnerDir))
+else
 {
-    New-Item -ItemType Directory -Path $RunnerDir -Force | Out-Null
-}
+    $archiveName = "actions-runner-win-x64-$RunnerVersion.zip"
+    $archiveUrl = "https://github.com/actions/runner/releases/download/v$RunnerVersion/$archiveName"
+    $tempZip = Join-Path $env:TEMP $archiveName
 
-Write-Host "Extracting actions/runner into $RunnerDir..."
-Expand-Archive -Path $tempZip -DestinationPath $RunnerDir -Force
-Remove-Item -Force $tempZip
+    Write-Host "Downloading GitHub Actions runner v$RunnerVersion..."
+    Invoke-WebRequest -Uri $archiveUrl -OutFile $tempZip -UseBasicParsing
 
-if (-not (Test-Path (Join-Path $RunnerDir "run.cmd")))
-{
-    Fail "Expected $RunnerDir\run.cmd after extraction, but it was not found."
+    Write-Host "Verifying SHA-256 checksum for $archiveName..."
+    $actualHash = (Get-FileHash -Path $tempZip -Algorithm SHA256).Hash.ToLowerInvariant()
+    $expectedHash = $RunnerSha256.ToLowerInvariant()
+    if ($actualHash -ne $expectedHash)
+    {
+        Remove-Item -Force -ErrorAction SilentlyContinue $tempZip
+        Fail "SHA-256 mismatch for $archiveName! Expected $expectedHash, got $actualHash."
+    }
+    Write-Host "SHA-256 verified: $actualHash"
+
+    if (-not (Test-Path $RunnerDir))
+    {
+        New-Item -ItemType Directory -Path $RunnerDir -Force | Out-Null
+    }
+
+    Write-Host "Extracting actions/runner into $RunnerDir..."
+    Expand-Archive -Path $tempZip -DestinationPath $RunnerDir -Force
+    Remove-Item -Force $tempZip
+
+    if (-not (Test-Path (Join-Path $RunnerDir "run.cmd")))
+    {
+        Fail "Expected $RunnerDir\run.cmd after extraction, but it was not found."
+    }
+
+    Set-Content -LiteralPath $runnerVersionMarker -Value $RunnerVersion -NoNewline
 }
 
 if ($isAdmin)

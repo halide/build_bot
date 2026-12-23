@@ -243,7 +243,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\build_bot\runners\windows
 `install.ps1`:
 - Checks `nvidia-smi` and verifies driver version `>= 576.02`
 - Creates the unprivileged local user `halide-runner` (in `Users` only, **not** `Administrators`) with a random password if it does not already exist, and configures LSA-encrypted interactive auto-logon via Microsoft-signed Sysinternals `Autologon64.exe`
-- Disables AC sleep, hibernation, and display sleep (`powercfg`) as well as Windows Error Reporting crash dialogs (`DontShowUI = 1` in HKCU and HKLM)
+- Disables AC sleep, hibernation, and display sleep (`powercfg`), disables Windows Error Reporting crash dialogs (`DontShowUI = 1` in HKCU and HKLM), enables Windows long paths (`LongPathsEnabled = 1`), and installs/enables OpenSSH Server (`sshd`, port 22 firewall rule, PowerShell default shell; opt out with `-SkipOpenSSH`)
 - Installs `Microsoft.VCRedist.2015+.x64` and `Kitware.CMake` via `winget`, ensuring `C:\Program Files\CMake\bin` (`ctest`) is on the Machine `PATH`
 - Installs `uv` into `C:\Program Files\uv`
 - Downloads `actions/runner` Windows x64, verifies its SHA-256 checksum, and extracts it to `C:\actions-runner`
