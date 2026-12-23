@@ -14,6 +14,7 @@ ARG RUNNER_SHA256=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba1
 # Minimal runtime dependencies:
 # - ca-certificates, curl, tar, xz-utils: downloading & unpacking test bundles
 # - cmake: provides ctest for running pre-built Halide_GPUTests suites
+# - libgomp1: OpenMP runtime linked by apps/blur
 # - libpng16-16t64, libjpeg-turbo8: image I/O libraries used by Halide tests
 # - ocl-icd-libopencl1, libvulkan1: OpenCL & Vulkan ICD loaders (driver libs injected by NVIDIA Container Toolkit)
 # - libicu74, libkrb5-3, liblttng-ust1t64, libssl3t64, zlib1g: .NET runtime deps for actions/runner on Ubuntu 24.04
@@ -22,6 +23,7 @@ RUN apt-get update \
         ca-certificates \
         cmake \
         curl \
+        libgomp1 \
         libicu74 \
         libjpeg-turbo8 \
         libkrb5-3 \
@@ -33,7 +35,9 @@ RUN apt-get update \
         tar \
         xz-utils \
         zlib1g \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /etc/OpenCL/vendors \
+    && echo "libnvidia-opencl.so.1" > /etc/OpenCL/vendors/nvidia.icd
 
 # Create an unprivileged runner user (without colliding with Ubuntu 24.04's default UID 1000 user).
 RUN useradd --create-home --home-dir /home/runner --shell /bin/bash runner \

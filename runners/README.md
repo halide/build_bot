@@ -52,8 +52,9 @@ Inside the runner execution environment there are **no**:
 **Container (`runners/linux/Dockerfile`, base `ubuntu:24.04`):**
 - `ca-certificates`, `curl`, `tar`, `xz-utils` — artifact download & archive extraction
 - `cmake` — provides `ctest`
+- `libgomp1` — OpenMP runtime linked by `apps/blur`
 - `libpng16-16t64`, `libjpeg-turbo8` — runtime image I/O libraries linked by Halide tests
-- `ocl-icd-libopencl1`, `libvulkan1` — OpenCL & Vulkan ICD loaders (NVIDIA driver libraries injected at runtime by NVIDIA Container Toolkit via `NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics`)
+- `ocl-icd-libopencl1` (+ `/etc/OpenCL/vendors/nvidia.icd`), `libvulkan1` — OpenCL & Vulkan ICD loaders (NVIDIA driver libraries injected at runtime by NVIDIA Container Toolkit via `NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics`)
 - `libicu74`, `libkrb5-3`, `liblttng-ust1t64`, `libssl3t64`, `zlib1g` — .NET runtime libraries required by `actions/runner` on Ubuntu 24.04
 - Official `actions/runner` Linux x64 release archive (pinned version & SHA-256 verified at build time), run as non-root user `runner`
 
