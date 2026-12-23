@@ -139,6 +139,11 @@ Set-Location $PSScriptRoot
 $runnersDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $isAdmin = Test-IsAdministrator
 
+if (-not $isAdmin)
+{
+    Fail "install.ps1 must be run from an elevated (Administrator) PowerShell window."
+}
+
 if ($RunnerUser -notmatch "\\")
 {
     $RunnerUser = "$env:COMPUTERNAME\$RunnerUser"
@@ -202,7 +207,7 @@ if ($isAdmin)
                 -Name $runnerUserName `
                 -Password $securePassword `
                 -FullName "Halide GPU Runner" `
-                -Description "Unprivileged local account for Halide ephemeral self-hosted GPU runner" `
+                -Description "Halide self-hosted GPU runner account" `
                 -PasswordNeverExpires `
                 -UserMayNotChangePassword | Out-Null
             Write-Host "Created local user '$RunnerUser'."
