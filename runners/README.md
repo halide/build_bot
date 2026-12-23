@@ -17,14 +17,14 @@ These machines exist exclusively for **GPU test execution**: workflows build Hal
 
 ### Target Fleet & Labels
 
-| Physical Host | OS | Runner Base Name | Labels (`runs-on`) |
+| Physical Host | OS | Runner Base Name (default: hostname) | Labels (`runs-on`) |
 |---|---|---|---|
-| `linux-worker-1` | Ubuntu 24.04 LTS (x86-64) | `linux-gpu-1` | `self-hosted`, `linux`, `x64`, `gpu`, `nvidia` |
-| `linux-worker-4` | Ubuntu 24.04 LTS (x86-64) | `linux-gpu-4` | `self-hosted`, `linux`, `x64`, `gpu`, `nvidia` |
-| `win-worker-3` | Windows 11 / Server (x86-64) | `win-gpu-3` | `self-hosted`, `windows`, `x64`, `gpu`, `nvidia`, `d3d12`, `vulkan` |
-| `win-worker-4` | Windows 11 / Server (x86-64) | `win-gpu-4` | `self-hosted`, `windows`, `x64`, `gpu`, `nvidia`, `d3d12`, `vulkan` |
+| `linux-worker-1` | Ubuntu 24.04 LTS (x86-64) | `linux-worker-1` | `self-hosted`, `linux`, `x64`, `gpu`, `nvidia` |
+| `linux-worker-4` | Ubuntu 24.04 LTS (x86-64) | `linux-worker-4` | `self-hosted`, `linux`, `x64`, `gpu`, `nvidia` |
+| `win-worker-3` | Windows 11 / Server (x86-64) | `win-worker-3` | `self-hosted`, `windows`, `x64`, `gpu`, `nvidia`, `d3d12`, `vulkan` |
+| `win-worker-4` | Windows 11 / Server (x86-64) | `win-worker-4` | `self-hosted`, `windows`, `x64`, `gpu`, `nvidia`, `d3d12`, `vulkan` |
 
-> Each ephemeral registration appends an 8-character random hex suffix (for example `linux-gpu-1-a1b2c3d4`) to avoid HTTP 422 name collisions while GitHub finishes tearing down the previous ephemeral runner. Jobs always target labels, never individual runner names.
+> Each ephemeral registration appends an 8-character random hex suffix (for example `win-worker-3-a1b2c3d4`) to avoid HTTP 422 name collisions while GitHub finishes tearing down the previous ephemeral runner. Jobs always target labels, never individual runner names.
 
 ---
 
@@ -37,7 +37,7 @@ Inside the runner execution environment there are **no**:
 - LLVM toolchains
 - `vcpkg` or build-time development headers
 - Python test stacks
-- `git` or Halide source checkouts
+- Halide source checkouts (on Linux, `git` is also omitted from the job container; on Windows, `Git.Git` may be installed on the host to manage `C:\build_bot`)
 
 ### Linux Host & Container Inventory
 
@@ -147,7 +147,7 @@ nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
 ```bash
 sudo git clone https://github.com/halide/build_bot.git /opt/halide-build-bot
 cd /opt/halide-build-bot/runners/linux
-sudo ./install.sh linux-gpu-1    # Use linux-gpu-4 on linux-worker-4
+sudo ./install.sh    # defaults to $(hostname -s), e.g. linux-worker-1
 ```
 
 `install.sh` verifies the NVIDIA driver floor, installs Docker Engine, NVIDIA Container Toolkit, and `uv`, creates the `halide-runner` service user, builds `halide-gpu-runner:latest`, verifies GPU passthrough inside the container, syncs the supervisor virtualenv into `/var/lib/halide-runner/venv`, and installs/enables `halide-gpu-runner.service`.
@@ -174,9 +174,9 @@ journalctl -u halide-gpu-runner.service -f
 
 1. Confirm the journal logs:
    - `GPU healthy: ...`
-   - `Minted ephemeral JIT config for runner linux-gpu-1-xxxxxxxx (id=..., labels=self-hosted,linux,x64,gpu,nvidia)`
-   - `Starting ephemeral runner container halide-gpu-runner-linux-gpu-1-xxxxxxxx`
-2. In GitHub (`https://github.com/halide/Halide/settings/actions/runners`), confirm `linux-gpu-1-xxxxxxxx` appears as **Idle** with labels `self-hosted`, `linux`, `x64`, `gpu`, `nvidia`.
+   - `Minted ephemeral JIT config for runner linux-worker-1-xxxxxxxx (id=..., labels=self-hosted,linux,x64,gpu,nvidia)`
+   - `Starting ephemeral runner container halide-gpu-runner-linux-worker-1-xxxxxxxx`
+2. In GitHub (`https://github.com/halide/Halide/settings/actions/runners`), confirm `linux-worker-1-xxxxxxxx` appears as **Idle** with labels `self-hosted`, `linux`, `x64`, `gpu`, `nvidia`.
 3. Verify the container image has no build tools and working GPU libraries:
    ```bash
    docker run --rm --gpus all --entrypoint bash halide-gpu-runner:latest -c \
@@ -198,31 +198,46 @@ When GitHub requires a newer `actions/runner` version:
 
 ## Windows Spin-Up (Windows 11 / Windows Server)
 
-### 1. Re-image and Install the NVIDIA Driver (R575+)
+Because Windows **Session 0** (Windows Services and non-interactive S4U scheduled tasks) isolates processes from WDDM graphics adapters, D3D12, Vulkan, and OpenCL GPU tests **must** run inside an **interactive desktop logon session (Session 1+)**. `install.ps1` automates creating the unprivileged `halide-runner` local account, configuring LSA-encrypted interactive auto-logon via Sysinternals `Autologon64.exe`, disabling AC sleep/hibernation/display-off (`powercfg`), and registering the interactive Scheduled Task.
 
-1. Install clean Windows 11 Pro / Enterprise or Windows Server 2022/2025 (x86-64) with Windows Update current.
-2. Install the NVIDIA Windows x86-64 driver **R575+** (`>= 576.02`) and reboot.
-3. Verify `nvidia-smi` in PowerShell:
+### 1. Install Windows 11 (Clean Image)
+
+1. Install Windows 11 (Home, Pro, or Server x86-64).
+   - **Computer name:** Set the hostname during setup (e.g. `win-worker-3` or `win-worker-4`), or rename afterward in an elevated PowerShell (`Rename-Computer -NewName "win-worker-3"`) and reboot before running `install.ps1`.
+   - **Local admin account (no Microsoft Account):** At the *"Unlock your Microsoft experience"* / Microsoft account sign-in screen, press **`Shift+F10`**, run **`start ms-cxh:localonly`**, and create the local administrator account **`halide-admin`** (do **not** name this account `halide-runner`; `install.ps1` creates the separate unprivileged `halide-runner` account).
+2. Run **Windows Update** until current, and install **Chrome** + **Chrome Remote Desktop** for remote administration and file transfer.
+
+### 2. Install NVIDIA Drivers (R575+) and Reboot
+
+1. Install the **NVIDIA Windows x86-64 display driver R575+** (`>= 576.02`) — display driver only, no CUDA Toolkit needed.
+2. **Reboot**, then confirm `nvidia-smi` works in PowerShell:
    ```powershell
    nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
    ```
 
-### 2. Transfer the Private Key, Download `halide/build_bot`, and Run `install.ps1`
+### 3. Clone `halide/build_bot` to `C:\build_bot`
 
-Because Windows **Session 0** (Windows Services and non-interactive S4U scheduled tasks) isolates processes from WDDM graphics adapters, D3D12, Vulkan, and OpenCL GPU tests **must** run inside an **interactive desktop logon session (Session 1+)**. `install.ps1` automates creating the unprivileged `halide-runner` local account, configuring LSA-encrypted interactive auto-logon via Sysinternals `Autologon64.exe`, disabling AC sleep/hibernation/display-off (`powercfg`), and registering the interactive Scheduled Task.
-
-1. Transfer the `halide-ci` GitHub App PEM key (`halide-ci.YYYY-MM-DD.private-key.pem`) onto the admin user's Desktop (Chrome Remote Desktop drops file transfers there automatically). `install.ps1` will detect it, copy it to `C:\halide-runner-secrets\github_app_private_key.pem` with restricted ACLs, and remove the Desktop copy.
-2. Open an elevated PowerShell (as your local admin account):
+In an elevated PowerShell as `halide-admin`:
 
 ```powershell
-# Download build_bot (git is not required on the runner; use a zip download or git if temporarily present)
-Invoke-WebRequest -Uri "https://github.com/halide/build_bot/archive/refs/heads/master.zip" -OutFile "C:\build_bot.zip"
-Expand-Archive -Path "C:\build_bot.zip" -DestinationPath "C:\" -Force
-Rename-Item "C:\build_bot-master" "C:\halide-build-bot"
-Remove-Item "C:\build_bot.zip"
+winget install -h Git.Git --accept-package-agreements --accept-source-agreements
+```
 
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\halide-build-bot\runners\windows\install.ps1 -RunnerName "win-gpu-3"
-# Use -RunnerName "win-gpu-4" on win-worker-4
+Open a **new** elevated PowerShell window (so `git` is on `PATH`) and clone `build_bot`:
+
+```powershell
+git clone https://github.com/halide/build_bot C:\build_bot
+```
+
+*(Alternatively, if you prefer not to install Git, download and extract the repository archive from GitHub into `C:\build_bot`.)*
+
+### 4. Transfer the Private Key and Run `install.ps1`
+
+1. Transfer the `halide-ci` GitHub App PEM key (`halide-ci.YYYY-MM-DD.private-key.pem`) onto `halide-admin`'s **Desktop** (Chrome Remote Desktop drops transferred files onto the Desktop automatically). `install.ps1` will detect it, copy it to `C:\halide-runner-secrets\github_app_private_key.pem` with restricted ACLs, and delete the Desktop copy.
+2. In an elevated PowerShell as `halide-admin`, run `install.ps1` (defaults `-RunnerName` to the lowercase machine hostname, e.g. `win-worker-3`, and `-RunnerUser` to `<COMPUTERNAME>\halide-runner`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\build_bot\runners\windows\install.ps1
 ```
 
 `install.ps1`:
@@ -236,15 +251,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\halide-build-bot\runners\
 - Syncs a `uv`-managed Python and lightweight supervisor virtualenv into machine-shared `C:\ProgramData\halide-gpu-runner` with read/execute ACLs for `halide-runner`
 - Registers the interactive logon Scheduled Task `HalideGPURunnerSupervisor` (`LogonType = Interactive`, `RunLevel = Limited`, org-scoped `-Org halide` by default)
 
-### 3. Reboot and Verify
+### 5. Reboot and Verify
 
-1. Reboot the machine. Windows will auto-log into `halide-runner` (Session 1+) and start `HalideGPURunnerSupervisor` automatically.
-2. Confirm `win-gpu-3-xxxxxxxx` registers in GitHub Actions with labels `self-hosted`, `windows`, `x64`, `gpu`, `nvidia`, `d3d12`, `vulkan`.
+1. **Reboot** the machine. Windows will auto-log into `halide-runner` (Session 1+) and start `HalideGPURunnerSupervisor` automatically.
+2. Confirm `win-worker-3-xxxxxxxx` appears in GitHub Actions (`https://github.com/organizations/halide/settings/actions/runners`) with labels `self-hosted`, `windows`, `x64`, `gpu`, `nvidia`, `d3d12`, `vulkan`.
 3. *(Optional)* To smoke-test a single cycle manually inside `halide-runner`'s interactive session:
    ```powershell
-   C:\halide-build-bot\runners\windows\run-supervisor.ps1 `
-     -RunnerName "win-gpu-3" `
-     -Once
+   powershell -NoProfile -ExecutionPolicy Bypass -File C:\build_bot\runners\windows\run-supervisor.ps1 -Once
    ```
 
 ---

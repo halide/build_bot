@@ -10,7 +10,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$RunnerName = $env:HALIDE_RUNNER_NAME,
+    [string]$RunnerName = $(if ($env:HALIDE_RUNNER_NAME) { $env:HALIDE_RUNNER_NAME } else { $env:COMPUTERNAME.ToLowerInvariant() }),
     [string]$RunnerDir = $(if ($env:HALIDE_RUNNER_DIR) { $env:HALIDE_RUNNER_DIR } else { "C:\actions-runner" }),
     [string]$PrivateKeyFile = $(if ($env:HALIDE_RUNNER_PRIVATE_KEY_FILE) { $env:HALIDE_RUNNER_PRIVATE_KEY_FILE } else { "C:\halide-runner-secrets\github_app_private_key.pem" }),
     [string]$StateDir = $(if ($env:HALIDE_RUNNER_STATE_DIR) { $env:HALIDE_RUNNER_STATE_DIR } else { "C:\ProgramData\halide-gpu-runner" }),
@@ -40,7 +40,7 @@ if ($sessionId -eq 0 -and -not $AllowSession0)
 
 if (-not $RunnerName)
 {
-    Fail "RunnerName (or HALIDE_RUNNER_NAME) is required (e.g. win-gpu-3)."
+    Fail "RunnerName (or HALIDE_RUNNER_NAME) is required (e.g. win-worker-3)."
 }
 
 if (-not (Test-Path $PrivateKeyFile -PathType Leaf))

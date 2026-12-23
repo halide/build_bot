@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Minimal setup script for a fresh Windows 11/Server NVIDIA GPU runner
-    (e.g. win-worker-3 -> win-gpu-3, win-worker-4 -> win-gpu-4).
+    (e.g. win-worker-3, win-worker-4).
 
 .DESCRIPTION
     Provisions a fresh Windows host end-to-end with ONLY the minimal runtime
@@ -27,7 +27,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$RunnerName = $env:COMPUTERNAME,
+    [string]$RunnerName = $env:COMPUTERNAME.ToLowerInvariant(),
     [string]$RunnerDir = "C:\actions-runner",
     [string]$SecretsDir = "C:\halide-runner-secrets",
     [string]$StateDir = "C:\ProgramData\halide-gpu-runner",

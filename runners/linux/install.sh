@@ -2,13 +2,13 @@
 set -euo pipefail
 
 # Host setup script for a fresh Ubuntu 24.04 LTS NVIDIA GPU runner machine
-# (e.g. linux-worker-1 -> linux-gpu-1, linux-worker-4 -> linux-gpu-4).
+# (e.g. linux-worker-1, linux-worker-4).
 #
 # Usage:
-#   sudo ./install.sh [runner-name]
+#   sudo ./install.sh [runner-name]   # defaults to $(hostname -s)
 #
 # Example:
-#   sudo ./install.sh linux-gpu-1
+#   sudo ./install.sh
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RUNNERS_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
