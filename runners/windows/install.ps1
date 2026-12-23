@@ -344,6 +344,33 @@ if ($isAdmin)
             Write-Warning "powercfg /change $powerSetting 0 exited with $LASTEXITCODE; verify power settings manually."
         }
     }
+
+    Write-Host "Configuring Windows Time (w32time) for automatic NTP sync on boot..."
+    try
+    {
+        Set-Service -Name w32time -StartupType Automatic -ErrorAction Stop
+        if ((Get-Service -Name w32time -ErrorAction Stop).Status -ne "Running")
+        {
+            Start-Service -Name w32time -ErrorAction Stop
+        }
+        & w32tm /config /manualpeerlist:"time.google.com,0x8 time.cloudflare.com,0x8 time.windows.com,0x8" /syncfromflags:manual /reliable:YES /update | Out-Null
+        if ($LASTEXITCODE -ne 0)
+        {
+            Write-Warning "w32tm /config exited with $LASTEXITCODE; verify NTP settings manually."
+        }
+        else
+        {
+            & w32tm /resync /force | Out-Null
+            if ($LASTEXITCODE -ne 0)
+            {
+                Write-Warning "w32tm /resync exited with $LASTEXITCODE; clock will sync once NTP is reachable."
+            }
+        }
+    }
+    catch
+    {
+        Write-Warning "Failed to configure Windows Time (w32time): $($_.Exception.Message)"
+    }
 }
 else
 {
@@ -421,7 +448,15 @@ if ($isAdmin)
             elseif ($sshCap.State -ne "Installed")
             {
                 Write-Host "Installing Windows capability $($sshCap.Name)..."
-                Add-WindowsCapability -Online -Name $sshCap.Name | Out-Null
+                try
+                {
+                    Add-WindowsCapability -Online -Name $sshCap.Name -ErrorAction Stop | Out-Null
+                }
+                catch
+                {
+                    Write-Warning ("Failed to install $($sshCap.Name): $($_.Exception.Message). " +
+                        "Continuing without OpenSSH (run Windows Update or install Microsoft.OpenSSH.Beta via winget).")
+                }
             }
             $sshdService = Get-Service -Name sshd -ErrorAction SilentlyContinue
         }

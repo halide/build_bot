@@ -94,7 +94,25 @@ def test_create_app_jwt_rs256_claims(rsa_keypair: tuple[str, str]) -> None:
     )
     assert decoded["iss"] == DEFAULT_CLIENT_ID
     assert decoded["iat"] == int(now) - 60
-    assert decoded["exp"] == int(now) + 570
+    assert decoded["exp"] == int(now) + 300
+
+
+def test_http_error_includes_github_message(rsa_keypair: tuple[str, str]) -> None:
+    private_pem, _ = rsa_keypair
+    session = Mock(spec=requests.Session)
+    session.post.return_value = _mock_response(
+        401,
+        {"message": "'Expiration time' claim ('exp') is too far in the future"},
+    )
+    client = GitHubAppClient(
+        client_id=DEFAULT_CLIENT_ID,
+        private_key=private_pem,
+        installation_id=DEFAULT_INSTALLATION_ID,
+        session=session,
+    )
+
+    with pytest.raises(requests.HTTPError, match="too far in the future"):
+        client.get_installation_token()
 
 
 def test_installation_token_caching_and_refresh(rsa_keypair: tuple[str, str]) -> None:

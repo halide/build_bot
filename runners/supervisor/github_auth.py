@@ -75,6 +75,25 @@ def make_runner_instance_name(base_name: str, *, unique_suffix: bool = True, suf
     return f"{cleaned[:max_prefix_len]}-{token}"
 
 
+def _raise_for_status(response: requests.Response) -> None:
+    """Raise HTTPError with GitHub's JSON message or response body when available."""
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        detail = ""
+        try:
+            data = response.json()
+            if isinstance(data, Mapping) and isinstance(data.get("message"), str) and data["message"]:
+                detail = data["message"]
+        except ValueError:
+            pass
+        if not detail and isinstance(response.text, str) and response.text.strip():
+            detail = response.text.strip()[:300]
+        if detail:
+            raise requests.HTTPError(f"{exc} ({detail})", response=response) from exc
+        raise
+
+
 def _parse_github_expiry(expires_at: str | None, now: float) -> float:
     """Parse an ISO-8601 GitHub timestamp into an epoch deadline with a safety margin."""
     if not expires_at:
@@ -117,7 +136,9 @@ class GitHubAppClient:
         now = int(self._clock())
         payload = {
             "iat": now - 60,
-            "exp": now + 570,
+            # GitHub rejects JWTs whose exp is > 600s ahead of server time; a 300s TTL
+            # leaves 5 minutes of forward clock-skew headroom for the immediate token exchange.
+            "exp": now + 300,
             "iss": self._client_id,
         }
         return jwt.encode(payload, self._private_key, algorithm="RS256")
@@ -139,7 +160,7 @@ class GitHubAppClient:
             },
             timeout=self._timeout_seconds,
         )
-        response.raise_for_status()
+        _raise_for_status(response)
         data = response.json()
         token = data["token"]
         if not isinstance(token, str) or not token:
@@ -180,7 +201,7 @@ class GitHubAppClient:
             logger.info("Installation token rejected with 401; refreshing and retrying generate-jitconfig")
             response = self._post_jitconfig(url, body, force_refresh=True)
 
-        response.raise_for_status()
+        _raise_for_status(response)
         data = response.json()
         encoded = data.get("encoded_jit_config")
         runner = data.get("runner", {})
