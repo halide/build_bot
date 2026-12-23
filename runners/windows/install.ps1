@@ -373,6 +373,14 @@ if ($isAdmin)
         Write-Host "Enabled Windows long paths (LongPathsEnabled = 1)."
     }
 
+    $oobePolicyKey = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE"
+    if (-not (Test-Path $oobePolicyKey))
+    {
+        New-Item -Path $oobePolicyKey -Force | Out-Null
+    }
+    Set-ItemProperty -Path $oobePolicyKey -Name "DisablePrivacyExperience" -Value 1 -Type DWord
+    Write-Host "Disabled first-logon privacy prompt (DisablePrivacyExperience = 1)."
+
     if (-not $SkipOpenSSH)
     {
         Write-Host "Enabling OpenSSH Server..."
@@ -585,7 +593,7 @@ else
 if ($isAdmin)
 {
     Write-Host "Granting $RunnerUser modify access on $RunnerDir..."
-    & icacls $RunnerDir /grant "${RunnerUser}:(OI)(CI)M" | Out-Null
+    & icacls $RunnerDir /grant "${RunnerUser}:(OI)(CI)M" /T /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0)
     {
         Write-Warning "icacls exited with $LASTEXITCODE; manually verify $RunnerUser can write to $RunnerDir."
@@ -705,6 +713,11 @@ if (-not (Test-Path $StateDir))
     New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
 }
 
+if ($isAdmin)
+{
+    & icacls $StateDir /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "${RunnerUser}:(OI)(CI)RX" | Out-Null
+}
+
 Write-Host "Syncing lightweight Python supervisor environment into $uvVenvDir..."
 $prevUvPythonInstallDir = $env:UV_PYTHON_INSTALL_DIR
 $prevUvProjectEnv = $env:UV_PROJECT_ENVIRONMENT
@@ -714,7 +727,9 @@ try
     $env:UV_PYTHON_INSTALL_DIR = $uvPythonDir
     $env:UV_PROJECT_ENVIRONMENT = $uvVenvDir
     $env:UV_CACHE_DIR = $uvCacheDir
-    & uv sync --directory $runnersDir --frozen --no-dev --managed-python
+    # Use --link-mode copy so venv files are never NTFS-hardlinked to the
+    # installing Administrator's private %TEMP% cache directory.
+    & uv sync --directory $runnersDir --frozen --no-dev --managed-python --link-mode copy --compile-bytecode
     if ($LASTEXITCODE -ne 0)
     {
         Fail "uv sync failed with exit code $LASTEXITCODE"
@@ -725,17 +740,26 @@ finally
     $env:UV_PYTHON_INSTALL_DIR = $prevUvPythonInstallDir
     $env:UV_PROJECT_ENVIRONMENT = $prevUvProjectEnv
     $env:UV_CACHE_DIR = $prevUvCacheDir
+    Remove-Item -LiteralPath $uvCacheDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 if ($isAdmin)
 {
-    Write-Host "Granting $RunnerUser read/execute access on $StateDir and $runnersDir..."
+    Write-Host "Granting $RunnerUser read/execute access recursively on $StateDir and $runnersDir..."
     & icacls $StateDir /inheritance:r /grant:r "Administrators:(OI)(CI)F" "SYSTEM:(OI)(CI)F" "${RunnerUser}:(OI)(CI)RX" | Out-Null
     if ($LASTEXITCODE -ne 0)
     {
         Write-Warning "icacls exited with $LASTEXITCODE; manually verify $RunnerUser can read/execute $StateDir."
     }
-    & icacls $runnersDir /grant "${RunnerUser}:(OI)(CI)RX" | Out-Null
+    foreach ($child in @(Get-ChildItem -LiteralPath $StateDir -Force -ErrorAction SilentlyContinue))
+    {
+        & icacls $child.FullName /reset /T /C /Q | Out-Null
+        if ($LASTEXITCODE -ne 0)
+        {
+            Write-Warning "icacls /reset exited with $LASTEXITCODE on $($child.FullName); manually verify ACLs."
+        }
+    }
+    & icacls $runnersDir /grant "${RunnerUser}:(OI)(CI)RX" /T /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0)
     {
         Write-Warning "icacls exited with $LASTEXITCODE; manually verify $RunnerUser can read $runnersDir."
