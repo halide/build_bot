@@ -400,6 +400,23 @@ if ($isAdmin)
             Set-Service -Name sshd -StartupType Automatic
             Start-Service -Name sshd
 
+            $publicProfiles = @(
+                Get-NetConnectionProfile -ErrorAction SilentlyContinue |
+                    Where-Object { $_.NetworkCategory -eq "Public" }
+            )
+            foreach ($netProfile in $publicProfiles)
+            {
+                try
+                {
+                    Write-Host "Setting network profile '$($netProfile.Name)' ($($netProfile.InterfaceAlias)) from Public to Private..."
+                    Set-NetConnectionProfile -InterfaceIndex $netProfile.InterfaceIndex -NetworkCategory Private -ErrorAction Stop
+                }
+                catch
+                {
+                    Write-Warning "Failed to switch '$($netProfile.InterfaceAlias)' to Private: $($_.Exception.Message)"
+                }
+            }
+
             $sshRule = Get-NetFirewallRule -Name "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue
             if (-not $sshRule)
             {
@@ -410,13 +427,14 @@ if ($isAdmin)
                     -Direction Inbound `
                     -Protocol TCP `
                     -Action Allow `
+                    -Profile Private, Domain `
                     -LocalPort 22 | Out-Null
             }
             elseif ($sshRule.Enabled -ne "True")
             {
                 Enable-NetFirewallRule -Name "OpenSSH-Server-In-TCP" | Out-Null
             }
-            Write-Host "Enabled OpenSSH Server (sshd running, port 22 open, default shell PowerShell)."
+            Write-Host "Enabled OpenSSH Server (sshd running, port 22 open on Private/Domain, default shell PowerShell)."
         }
     }
 }
