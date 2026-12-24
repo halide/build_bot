@@ -16,8 +16,9 @@ GPU CI jobs now run on [GitHub Actions](https://github.com/halide/Halide/actions
   rolling runner upgrades, bastion SSH hardening, and rolling reboots) over
   `ProxyJump` through `buildbot.halide-lang.org`.
 - **[`docker-compose.yml`](docker-compose.yml) & [`caddy/`](caddy/Caddyfile):**
-  [Caddy] reverse proxy with automatic HTTPS deployed on
-  `buildbot.halide-lang.org` via GitHub Actions on pushes to `master`.
+  [Beszel] runner health monitor (at `/status`) behind a [Caddy] reverse proxy
+  with automatic HTTPS deployed on `buildbot.halide-lang.org` via GitHub Actions
+  on pushes to `master`.
 
 ## Development
 
@@ -35,6 +36,7 @@ egress IPs can be flagged for unrelated tenant activity). Package hosting moved
 to [halide/pypi] and CI job execution runs directly against GitHub Actions so
 CI never depends on this host's network path.
 
+[Beszel]: https://beszel.dev
 [Caddy]: https://caddyserver.com
 [halide/pypi]: https://github.com/halide/pypi
 [uv]: https://docs.astral.sh/uv

@@ -6,12 +6,21 @@ all:
           ansible_host: buildbot.halide-lang.org
           ansible_port: 2222
           ansible_user: ubuntu
+          ansible_ssh_common_args: >-
+            -o ControlMaster=auto
+            -o ControlPersist=120s
+            -o ControlPath=~/.ansible/cp/halide-bastion-%C
 
     gpu_runners:
       vars:
-        # ProxyJump through the bastion so maintainer laptops never need to
-        # join the Tailscale tailnet and no private keys live on the bastion.
-        ansible_ssh_common_args: "-J ubuntu@buildbot.halide-lang.org:2222"
+        # Multiplex all ProxyJump hops over one single SSH connection to the
+        # bastion so parallel Ansible runs do not trip SSH rate limits or IDS.
+        ansible_ssh_common_args: >-
+          -o ProxyCommand="ssh -W %h:%p -p 2222
+          -o ControlMaster=auto
+          -o ControlPersist=120s
+          -o ControlPath=~/.ansible/cp/halide-bastion-%C
+          ubuntu@buildbot.halide-lang.org"
       children:
         linux_runners:
           vars:

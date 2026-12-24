@@ -30,6 +30,9 @@ machines.
        HostName buildbot.halide-lang.org
        Port 2222
        User ubuntu
+       ControlMaster auto
+       ControlPath ~/.ssh/cm-%r@%h:%p
+       ControlPersist 2m
 
    Host linux-worker-1 linux-worker-4
        User halidenightly
@@ -80,6 +83,10 @@ uv run --group ops ansible-playbook playbooks/status.yml --limit win-worker-4
 
 # Harden SSH jump-host config on buildbot.halide-lang.org
 uv run --group ops ansible-playbook playbooks/bastion.yml
+
+# Deploy or upgrade Beszel monitoring agents across all 4 GPU runners
+# (auto-reads Beszel Hub's public key from halide-bastion)
+uv run --group ops ansible-playbook playbooks/beszel-agents.yml
 
 # Safe rolling reboot + post-boot GPU check (always scope with --limit unless intended)
 uv run --group ops ansible-playbook playbooks/reboot.yml --limit win-worker-4

@@ -1,4 +1,14 @@
 services:
+  beszel:
+    image: henrygd/beszel:0.21.2
+    environment:
+      APP_URL: https://buildbot.halide-lang.org/status
+    volumes:
+      - beszel-data:/beszel_data
+    logging:
+      driver: local
+    restart: unless-stopped
+
   caddy:
     image: caddy:2-alpine
     # --watch reloads the Caddyfile on change. It works only because the
@@ -7,6 +17,8 @@ services:
     # invisible to the running container (and a reload would re-read stale
     # content). Mounting the parent dirs lets the new inodes show through.
     command: caddy run --config /etc/caddy/Caddyfile --adapter caddyfile --watch
+    depends_on:
+      - beszel
     ports:
       - "80:80"
       - "443:443"
@@ -21,5 +33,6 @@ services:
     restart: unless-stopped
 
 volumes:
+  beszel-data:
   caddy-data:
   caddy-config:
