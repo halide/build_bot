@@ -14,10 +14,16 @@
   hosts: bastion
   gather_facts: false
   tasks:
-    - name: Read /beszel_data/id_ed25519.pub from Beszel Hub container
+    - name: Derive SSH public key from Beszel Hub container's /beszel_data/id_ed25519
       ansible.builtin.shell:
         executable: /bin/bash
-        cmd: docker compose -f ~/build_bot/docker-compose.yml exec -T beszel cat /beszel_data/id_ed25519.pub
+        cmd: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          docker compose -f ~/build_bot/docker-compose.yml cp beszel:/beszel_data/id_ed25519 "$tmp/id_ed25519" >/dev/null 2>&1
+          chmod 600 "$tmp/id_ed25519"
+          ssh-keygen -y -f "$tmp/id_ed25519"
       register: hub_pubkey_cmd
       changed_when: false
       when: beszel_key is not defined
@@ -31,7 +37,7 @@
         that:
           - resolved_beszel_key is match('^ssh-')
         fail_msg: >-
-          Could not read Beszel Hub SSH public key from /beszel_data/id_ed25519.pub.
+          Could not derive Beszel Hub SSH public key from /beszel_data/id_ed25519.
           Ensure Beszel Hub is running at https://buildbot.halide-lang.org/status
           or pass -e beszel_key="ssh-ed25519 ...".
 
@@ -198,8 +204,24 @@
           $ErrorActionPreference = "Stop"
           $forceUpgradeBool = $ForceUpgrade -ieq "true"
 
+          function Invoke-Native {
+              param([string]$Exe, [string[]]$Arguments)
+              $prev = $ErrorActionPreference
+              $ErrorActionPreference = "Continue"
+              try {
+                  $out = & $Exe @Arguments 2>&1 | ForEach-Object { "$_" }
+                  $code = $LASTEXITCODE
+              } finally {
+                  $ErrorActionPreference = $prev
+              }
+              if ($code -ne 0) {
+                  throw "$Exe $($Arguments -join ' ') failed (exit $code): $($out -join "`n")"
+              }
+              return $out
+          }
+
           $tsExe = "C:\Program Files\Tailscale\tailscale.exe"
-          $tsIp = (& $tsExe ip -4 | Select-Object -First 1).Trim()
+          $tsIp = (Invoke-Native $tsExe @("ip", "-4") | Select-Object -First 1).Trim()
           if (-not $tsIp) {
               throw "tailscale ip -4 returned no IPv4 address"
           }
@@ -215,7 +237,7 @@
           # Ensure NSSM is available.
           $nssm = Get-Command nssm -ErrorAction SilentlyContinue
           if (-not $nssm) {
-              & winget install -e --id NSSM.NSSM --accept-package-agreements --accept-source-agreements
+              Invoke-Native "winget" @("install", "-e", "--id", "NSSM.NSSM", "--accept-package-agreements", "--accept-source-agreements") | Out-Null
               $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
               $nssm = Get-Command nssm -ErrorAction SilentlyContinue
               if (-not $nssm) {
@@ -233,7 +255,13 @@
 
           $needsInstall = $forceUpgradeBool -or -not (Test-Path -LiteralPath $agentExe -PathType Leaf)
           if (-not $needsInstall) {
-              $verOut = (& $agentExe -v 2>&1) -join " "
+              $prev = $ErrorActionPreference
+              $ErrorActionPreference = "Continue"
+              try {
+                  $verOut = (& $agentExe -v 2>&1 | ForEach-Object { "$_" }) -join " "
+              } finally {
+                  $ErrorActionPreference = $prev
+              }
               if ($verOut -notmatch [regex]::Escape($Version)) {
                   $needsInstall = $true
               }
@@ -267,24 +295,21 @@
 
           # Write Hub public key with ASCII encoding (no BOM) and restricted ACLs.
           [System.IO.File]::WriteAllText($keyFile, "$HubKey`n", [System.Text.UTF8Encoding]::new($false))
-          & icacls $keyFile /inheritance:r /grant:r "Administrators:F" "SYSTEM:F" | Out-Null
+          Invoke-Native "icacls" @($keyFile, "/inheritance:r", "/grant:r", "Administrators:F", "SYSTEM:F") | Out-Null
 
           if (-not $existingSvc) {
-              & $nssmPath install beszel-agent $agentExe | Out-Null
+              Invoke-Native $nssmPath @("install", "beszel-agent", $agentExe) | Out-Null
           } else {
-              & $nssmPath set beszel-agent Application $agentExe | Out-Null
+              Invoke-Native $nssmPath @("set", "beszel-agent", "Application", $agentExe) | Out-Null
           }
-          & $nssmPath set beszel-agent AppDirectory $installDir | Out-Null
-          & $nssmPath set beszel-agent Start SERVICE_DELAYED_AUTO_START | Out-Null
-          & $nssmPath set beszel-agent DependOnService Tailscale | Out-Null
-          & $nssmPath set beszel-agent AppStdout (Join-Path $logDir "beszel-agent.log") | Out-Null
-          & $nssmPath set beszel-agent AppStderr (Join-Path $logDir "beszel-agent.log") | Out-Null
-          & $nssmPath set beszel-agent AppRotateFiles 1 | Out-Null
-          & $nssmPath set beszel-agent AppRotateBytes 5242880 | Out-Null
-          & $nssmPath set beszel-agent AppEnvironmentExtra `
-              "LISTEN=${tsIp}:${Port}" `
-              "KEY_FILE=$keyFile" `
-              "GPU_COLLECTOR=nvml,nvidia-smi" | Out-Null
+          Invoke-Native $nssmPath @("set", "beszel-agent", "AppDirectory", $installDir) | Out-Null
+          Invoke-Native $nssmPath @("set", "beszel-agent", "Start", "SERVICE_DELAYED_AUTO_START") | Out-Null
+          Invoke-Native $nssmPath @("set", "beszel-agent", "DependOnService", "Tailscale") | Out-Null
+          Invoke-Native $nssmPath @("set", "beszel-agent", "AppStdout", (Join-Path $logDir "beszel-agent.log")) | Out-Null
+          Invoke-Native $nssmPath @("set", "beszel-agent", "AppStderr", (Join-Path $logDir "beszel-agent.log")) | Out-Null
+          Invoke-Native $nssmPath @("set", "beszel-agent", "AppRotateFiles", "1") | Out-Null
+          Invoke-Native $nssmPath @("set", "beszel-agent", "AppRotateBytes", "5242880") | Out-Null
+          Invoke-Native $nssmPath @("set", "beszel-agent", "AppEnvironmentExtra", "LISTEN=${tsIp}:${Port}", "KEY_FILE=$keyFile", "GPU_COLLECTOR=nvml,nvidia-smi") | Out-Null
 
           # Allow Beszel Hub inbound strictly from the Tailscale CGNAT range.
           $ruleName = "Beszel-Agent-Tailscale-In"

@@ -501,6 +501,17 @@ def test_windows_cleanup_wipes_work_and_temp_including_readonly(tmp_path: Path) 
     readonly_file.write_bytes(b"binary")
     readonly_file.chmod(stat.S_IREAD)
 
+    # Simulate stale dotfiles left behind after an abrupt reboot/crash while
+    # verifying install metadata (.halide-runner-version) and binaries stay intact.
+    for stale_name in (".runner", ".credentials", ".credentials_rsaparams"):
+        stale = runner_dir / stale_name
+        stale.write_text("stale", encoding="utf-8")
+        stale.chmod(stat.S_IREAD)
+    version_marker = runner_dir / ".halide-runner-version"
+    version_marker.write_text("2.339.1", encoding="utf-8")
+    run_cmd = runner_dir / "run.cmd"
+    run_cmd.write_text("@echo off\n", encoding="utf-8")
+
     temp_dir = runner_dir / "_temp"
     temp_dir.mkdir(parents=True)
     (temp_dir / "stale.tmp").write_text("temp data", encoding="utf-8")
@@ -519,6 +530,11 @@ def test_windows_cleanup_wipes_work_and_temp_including_readonly(tmp_path: Path) 
 
     warnings = executor.cleanup_workspace()
     assert warnings == []
+    assert not (runner_dir / ".runner").exists()
+    assert not (runner_dir / ".credentials").exists()
+    assert not (runner_dir / ".credentials_rsaparams").exists()
+    assert version_marker.is_file()
+    assert run_cmd.is_file()
     assert work_dir.is_dir() and list(work_dir.iterdir()) == []
     assert temp_dir.is_dir() and list(temp_dir.iterdir()) == []
     assert extra_temp.is_dir() and list(extra_temp.iterdir()) == []

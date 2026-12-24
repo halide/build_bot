@@ -9,6 +9,8 @@ all:
           ansible_ssh_common_args: >-
             -o ControlMaster=auto
             -o ControlPersist=10m
+            -o ServerAliveInterval=15
+            -o ServerAliveCountMax=3
             -o ControlPath=~/.ansible/cp/halide-bastion-%C
 
     gpu_runners:
@@ -19,7 +21,9 @@ all:
           -o ProxyCommand="ssh -W %h:%p -p 2222
           -o ControlMaster=auto
           -o ControlPersist=10m
-          -o ControlPath=~/.ansible/cp/halide-bastion-%C
+          -o ServerAliveInterval=15
+          -o ServerAliveCountMax=3
+          -o ControlPath=~/.ansible/cp/halide-bastion-%%C
           ubuntu@buildbot.halide-lang.org"
       children:
         linux_runners:

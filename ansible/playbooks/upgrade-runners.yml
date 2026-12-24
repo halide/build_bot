@@ -17,6 +17,10 @@
         executable: /bin/bash
         cmd: |
           set -euo pipefail
+          umask 022
+          if [[ ! -d /opt/halide-build-bot/.git ]]; then
+            git clone https://github.com/halide/build_bot.git /opt/halide-build-bot
+          fi
           git -c safe.directory=/opt/halide-build-bot -C /opt/halide-build-bot fetch origin master
           git -c safe.directory=/opt/halide-build-bot -C /opt/halide-build-bot checkout -B master origin/master
       changed_when: true
@@ -48,12 +52,24 @@
       ansible.windows.win_powershell:
         script: |
           $ErrorActionPreference = "Stop"
-          & git -C C:\build_bot fetch origin master
-          if ($LASTEXITCODE -ne 0) { throw "git fetch failed with exit code $LASTEXITCODE" }
-          & git -C C:\build_bot checkout -B master origin/master
-          if ($LASTEXITCODE -ne 0) { throw "git checkout failed with exit code $LASTEXITCODE" }
-          & powershell -NoProfile -ExecutionPolicy Bypass -File C:\build_bot\runners\windows\install.ps1 -RunnerName "{{ halide_runner_name }}"
-          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed with exit code $LASTEXITCODE" }
+          function Invoke-Native {
+              param([string]$Exe, [string[]]$Arguments)
+              $prev = $ErrorActionPreference
+              $ErrorActionPreference = "Continue"
+              try {
+                  $out = & $Exe @Arguments 2>&1 | ForEach-Object { "$_" }
+                  $code = $LASTEXITCODE
+              } finally {
+                  $ErrorActionPreference = $prev
+              }
+              if ($code -ne 0) {
+                  throw "$Exe $($Arguments -join ' ') failed (exit $code): $($out -join "`n")"
+              }
+              return $out
+          }
+          Invoke-Native "git" @("-C", "C:\build_bot", "fetch", "origin", "master") | Out-Null
+          Invoke-Native "git" @("-C", "C:\build_bot", "checkout", "-B", "master", "origin/master") | Out-Null
+          Invoke-Native "powershell" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:\build_bot\runners\windows\install.ps1", "-RunnerName", "{{ halide_runner_name }}")
       register: windows_install
 
     - name: Reboot Windows runner when requested
