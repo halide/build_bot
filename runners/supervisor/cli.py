@@ -14,6 +14,7 @@ from supervisor.config import (
     DEFAULT_DOCKER_SHM_SIZE,
     DEFAULT_INSTALLATION_ID,
     DEFAULT_LINUX_LABELS,
+    DEFAULT_MAX_CONSECUTIVE_FAILURES,
     DEFAULT_MIN_DRIVER_VERSION,
     DEFAULT_NVIDIA_DRIVER_CAPABILITIES,
     DEFAULT_REPO,
@@ -134,6 +135,15 @@ def build_parser(env: Mapping[str, str] | None = None) -> argparse.ArgumentParse
         type=float,
         default=float(environ.get("HALIDE_RUNNER_BACKOFF_MAX", "300")),
         help="Maximum failure backoff delay in seconds (default: 300).",
+    )
+    parser.add_argument(
+        "--max-consecutive-failures",
+        type=int,
+        default=int(environ.get("HALIDE_RUNNER_MAX_CONSECUTIVE_FAILURES", str(DEFAULT_MAX_CONSECUTIVE_FAILURES))),
+        help=(
+            "Stop supervisor after this many consecutive failures to avoid leaking stale runners "
+            f"(0 disables; default: {DEFAULT_MAX_CONSECUTIVE_FAILURES})."
+        ),
     )
     parser.add_argument(
         "--no-unique-suffix",
@@ -263,6 +273,7 @@ def parse_config(
         nvidia_smi_bin=args.nvidia_smi_bin,
         unique_name_suffix=not args.no_unique_suffix,
         once=args.once,
+        max_consecutive_failures=args.max_consecutive_failures,
         backoff=BackoffConfig(
             initial_seconds=args.backoff_initial,
             max_seconds=args.backoff_max,

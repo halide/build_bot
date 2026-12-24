@@ -18,6 +18,7 @@ Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=/etc/halide-gpu-runner/runner.env
 ExecStart=/usr/local/bin/uv run --directory /opt/halide-build-bot/runners --frozen --no-dev --no-sync python -m supervisor --mode linux-docker
 Restart=always
+RestartPreventExitStatus=78
 RestartSec=10
 TimeoutStopSec=90
 KillMode=mixed

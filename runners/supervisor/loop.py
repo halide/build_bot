@@ -3,6 +3,7 @@
 import logging
 import signal
 import threading
+import time
 from collections.abc import Callable
 
 import requests
@@ -14,8 +15,17 @@ from supervisor.health import GpuHealthResult, check_nvidia_gpu
 
 logger = logging.getLogger(__name__)
 
+# Distinct exit status (EX_CONFIG) returned when the circuit breaker trips so
+# systemd (RestartPreventExitStatus=78) does not restart a persistently broken host.
+EXIT_CIRCUIT_BREAKER = 78
+
+# If a runner exits 0 faster than this AND we cannot confirm via GitHub API that
+# it actually consumed its ephemeral registration, treat it as a startup crash.
+_FAST_EXIT_UNVERIFIED_SECONDS = 5.0
+
 type HealthCheckFn = Callable[[], GpuHealthResult]
 type SleepFn = Callable[[float, threading.Event], bool]
+type ClockFn = Callable[[], float]
 
 
 def interruptible_sleep(seconds: float, shutdown_event: threading.Event) -> bool:
@@ -36,6 +46,7 @@ class RunnerSupervisor:
         *,
         health_check: HealthCheckFn | None = None,
         sleep_fn: SleepFn = interruptible_sleep,
+        clock_fn: ClockFn = time.monotonic,
         shutdown_event: threading.Event | None = None,
     ) -> None:
         self._config = config
@@ -49,6 +60,7 @@ class RunnerSupervisor:
             )
         )
         self._sleep_fn = sleep_fn
+        self._clock_fn = clock_fn
         self._shutdown_event = shutdown_event or threading.Event()
         self._consecutive_failures = 0
 
@@ -76,16 +88,24 @@ class RunnerSupervisor:
             return None, self._config.org
         return self._config.repo, None
 
-    def _cleanup_runner_best_effort(self, runner_id: int, runner_name: str) -> None:
+    def _cleanup_runner_best_effort(self, runner_id: int, runner_name: str) -> bool | None:
+        """Delete an ephemeral runner registration if it still exists on GitHub.
+
+        Returns True if an unused registration was deleted, False if it was already
+        removed (e.g. consumed by a real job), or None if the API check failed.
+        """
         if runner_id <= 0:
-            return
+            return False
         repo, org = self._target_scope()
         try:
             removed = self._github_client.delete_runner(runner_id=runner_id, repo=repo, org=org)
             if removed is True:
                 logger.info("Removed unused ephemeral runner registration %s (id=%s)", runner_name, runner_id)
+                return True
+            return False
         except (requests.RequestException, ValueError) as exc:
             logger.warning("Failed to remove runner registration %s (id=%s): %s", runner_name, runner_id, exc)
+            return None
 
     def _cleanup_stale_offline_runners_best_effort(self) -> None:
         repo, org = self._target_scope()
@@ -156,6 +176,7 @@ class RunnerSupervisor:
             ",".join(self._config.labels),
         )
 
+        started = self._clock_fn()
         try:
             result: ExecutionResult = self._executor.run_once(jit_config, self._shutdown_event)
         except OSError as exc:
@@ -168,6 +189,7 @@ class RunnerSupervisor:
             )
             self._cleanup_runner_best_effort(jit_config.runner_id, jit_config.runner_name)
             return False
+        elapsed = self._clock_fn() - started
 
         if result.terminated_by_signal:
             logger.info("Runner %s stopped due to supervisor shutdown", jit_config.runner_name)
@@ -175,9 +197,34 @@ class RunnerSupervisor:
             return True
 
         if result.exit_code == 0:
-            self._consecutive_failures = 0
-            logger.info("Ephemeral runner %s completed cleanly", jit_config.runner_name)
-            return True
+            # GitHub's run.cmd / run.sh wrappers map fatal Runner.Listener errors
+            # (exit codes 1, 5, and unhandled exceptions) to exit code 0. For a real
+            # completed ephemeral job, GitHub deletes the registration automatically
+            # (DELETE -> 404/False); if the registration is still present (True), no
+            # job ran and the runner exited abnormally despite returning 0.
+            removed = self._cleanup_runner_best_effort(jit_config.runner_id, jit_config.runner_name)
+            if removed is False:
+                self._consecutive_failures = 0
+                logger.info("Ephemeral runner %s completed cleanly", jit_config.runner_name)
+                return True
+            if removed is None and elapsed >= _FAST_EXIT_UNVERIFIED_SECONDS:
+                self._consecutive_failures = 0
+                logger.info("Ephemeral runner %s exited 0 after %.1fs", jit_config.runner_name, elapsed)
+                return True
+            self._consecutive_failures += 1
+            logger.error(
+                "Runner %s exited with status 0 after %.1fs without consuming its JIT registration "
+                "(failure #%d); running post-failure GPU check",
+                jit_config.runner_name,
+                elapsed,
+                self._consecutive_failures,
+            )
+            post_health = self._health_check()
+            if not post_health.healthy:
+                logger.error("Post-failure GPU health check FAILED: %s", post_health.reason)
+            else:
+                logger.info("Post-failure GPU health check passed: %s", post_health.reason)
+            return False
 
         self._consecutive_failures += 1
         logger.warning(
@@ -212,6 +259,14 @@ class RunnerSupervisor:
             if self._shutdown_event.is_set():
                 break
             if not ok:
+                max_failures = self._config.max_consecutive_failures
+                if max_failures > 0 and self._consecutive_failures >= max_failures:
+                    logger.critical(
+                        "Circuit breaker tripped after %d consecutive failures; stopping supervisor (exit %d)",
+                        self._consecutive_failures,
+                        EXIT_CIRCUIT_BREAKER,
+                    )
+                    return EXIT_CIRCUIT_BREAKER
                 delay = self._config.backoff.delay_for_attempt(self._consecutive_failures)
                 logger.warning("Backing off for %.1fs before next attempt", delay)
                 self._sleep_fn(delay, self._shutdown_event)
