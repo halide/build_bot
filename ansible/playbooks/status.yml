@@ -7,15 +7,17 @@
       ansible.builtin.shell:
         executable: /bin/bash
         cmd: |
+          {% raw %}
           set -euo pipefail
           echo "=== git ==="
           git -C ~/build_bot rev-parse --short HEAD 2>/dev/null || echo "n/a"
           echo "=== disk ==="
           df -h / | tail -n 1
           echo "=== docker compose ==="
-          {% raw %}docker compose -f ~/build_bot/docker-compose.yml ps --format "table {{.Name}}\t{{.Status}}" 2>/dev/null || echo "n/a"{% endraw %}
+          docker compose -f ~/build_bot/docker-compose.yml ps --format "table {{.Name}}\t{{.Status}}" 2>/dev/null || echo "n/a"
           echo "=== tailscale ==="
           tailscale status --peers=true 2>/dev/null || echo "tailscale not running"
+          {% endraw %}
       register: bastion_status
       changed_when: false
 
@@ -31,18 +33,20 @@
       ansible.builtin.shell:
         executable: /bin/bash
         cmd: |
+          {% raw %}
           set -euo pipefail
           echo "=== gpu ==="
           nvidia-smi --query-gpu=name,driver_version,memory.total,temperature.gpu,pstate --format=csv,noheader
           echo "=== supervisor ==="
           systemctl is-active halide-gpu-runner.service || true
           echo "=== docker ==="
-          {% raw %}echo "cgroup_driver=$(docker info --format '{{.CgroupDriver}}' 2>/dev/null || echo unknown)"
-          docker ps --format '{{.Names}} ({{.Status}})' 2>/dev/null || true{% endraw %}
+          echo "cgroup_driver=$(docker info --format '{{.CgroupDriver}}' 2>/dev/null || echo unknown)"
+          docker ps --format '{{.Names}} ({{.Status}})' 2>/dev/null || true
           echo "=== disk ==="
           df -h / | tail -n 1
           echo "=== build_bot ==="
-          git -C /opt/halide-build-bot rev-parse --short HEAD 2>/dev/null || echo "n/a"
+          git -c safe.directory=/opt/halide-build-bot -C /opt/halide-build-bot rev-parse --short HEAD 2>/dev/null || echo "n/a"
+          {% endraw %}
       register: linux_status
       changed_when: false
 
