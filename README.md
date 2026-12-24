@@ -30,13 +30,6 @@ $ uv run --directory runners ty check --error-on-warning supervisor tests
 $ uv run ruff check && uv run ruff format --check
 ```
 
-Note on the MIT VM (`buildbot.halide-lang.org`): this host is occasionally
-subject to border-security IP quarantines outside anyone's control (shared
-egress IPs can be flagged for unrelated tenant activity). Package hosting moved
-to [halide/pypi] and CI job execution runs directly against GitHub Actions so
-CI never depends on this host's network path.
-
 [Beszel]: https://beszel.dev
 [Caddy]: https://caddyserver.com
-[halide/pypi]: https://github.com/halide/pypi
 [uv]: https://docs.astral.sh/uv

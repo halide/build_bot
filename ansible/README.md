@@ -32,7 +32,7 @@ machines.
        User ubuntu
        ControlMaster auto
        ControlPath ~/.ssh/cm-%r@%h:%p
-       ControlPersist 2m
+       ControlPersist 10m
 
    Host linux-worker-1 linux-worker-4
        User halidenightly
