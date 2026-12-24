@@ -39,37 +39,10 @@
         state: started
         enabled: true
 
-    - name: Check whether ssh.socket systemd activation is in use (Ubuntu 24.04+)
-      ansible.builtin.command:
-        argv:
-          - systemctl
-          - is-enabled
-          - ssh.socket
-      register: ssh_socket_enabled
-      changed_when: false
-      failed_when: false
-
-    - name: Ensure /etc/systemd/system/ssh.socket.d exists
+    - name: Remove legacy ssh.socket listen.conf drop-in (Ubuntu 24.04+ sshd-socket-generator handles Port)
       ansible.builtin.file:
-        path: /etc/systemd/system/ssh.socket.d
-        state: directory
-        owner: root
-        group: root
-        mode: "0755"
-      when: ssh_socket_enabled.rc == 0
-
-    - name: Configure ssh.socket to listen on port {{ bastion_ssh_port }}
-      ansible.builtin.copy:
-        dest: /etc/systemd/system/ssh.socket.d/listen.conf
-        owner: root
-        group: root
-        mode: "0644"
-        content: |
-          # Managed by halide/build_bot ansible/playbooks/bastion.yml
-          [Socket]
-          ListenStream=
-          ListenStream={{ bastion_ssh_port }}
-      when: ssh_socket_enabled.rc == 0
+        path: /etc/systemd/system/ssh.socket.d/listen.conf
+        state: absent
       notify: Reload ssh
 
     - name: Install hardened SSH jump-host drop-in config
