@@ -23,6 +23,9 @@ worker/windows
 worker/buildbot.tac
 worker/llvm*
 
+# Self-hosted GitHub Actions GPU runners (standalone project)
+runners/
+
 # Misc
 .ruff_cache
 *.pyc

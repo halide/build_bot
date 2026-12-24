@@ -1,0 +1,31 @@
+[Unit]
+Description=Halide Ephemeral GitHub Actions GPU Runner Supervisor
+Documentation=https://github.com/halide/build_bot/blob/master/runners/README.md
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=halide-runner
+Group=halide-runner
+SupplementaryGroups=docker
+StateDirectory=halide-runner
+WorkingDirectory=/opt/halide-build-bot/runners
+Environment=HOME=/var/lib/halide-runner
+Environment=UV_PROJECT_ENVIRONMENT=/var/lib/halide-runner/venv
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/halide-gpu-runner/runner.env
+ExecStart=/usr/local/bin/uv run --directory /opt/halide-build-bot/runners --frozen --no-dev --no-sync python -m supervisor --mode linux-docker
+Restart=always
+RestartSec=10
+TimeoutStopSec=90
+KillMode=mixed
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=halide-gpu-runner
+
+[Install]
+WantedBy=multi-user.target
