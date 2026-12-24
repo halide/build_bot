@@ -36,6 +36,18 @@ _DOCKER_PASSTHROUGH_ENV_KEYS = (
 _SUPERVISOR_ENV_PREFIX = "HALIDE_RUNNER_"
 _CONTAINER_NAME_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 
+# actions/runner writes these hidden state files in runner_dir on Windows. If a
+# host reboots or crashes while Runner.Listener is alive, they linger on disk
+# with the Hidden attribute, causing the next `--jitconfig` launch to fail with
+# `UnauthorizedAccessException: Access to the path 'C:\actions-runner\.runner' is denied`.
+_STALE_WINDOWS_RUNNER_FILES = (
+    ".runner",
+    ".credentials",
+    ".credentials_rsaparams",
+    ".runner_migrated",
+    ".credentials_migrated",
+)
+
 
 @dataclass(frozen=True)
 class ExecutionResult:
@@ -211,8 +223,23 @@ class WindowsNativeExecutor:
         self._base_env = base_env
 
     def cleanup_workspace(self) -> list[str]:
-        """Wipe the runner's _work directory and dedicated/configured temp staging directories."""
+        """Wipe stale runner dotfiles, _work, and configured temp staging directories."""
         warnings: list[str] = []
+        for name in _STALE_WINDOWS_RUNNER_FILES:
+            dotfile = self._config.runner_dir / name
+            if not dotfile.exists() and not dotfile.is_symlink():
+                continue
+            try:
+                try:
+                    dotfile.unlink()
+                except PermissionError:
+                    os.chmod(dotfile, stat.S_IWRITE)
+                    dotfile.unlink()
+            except OSError as exc:
+                msg = f"Failed to remove stale runner file {dotfile}: {exc}"
+                logger.warning("%s", msg)
+                warnings.append(msg)
+
         work_dir = self._config.runner_dir / self._work_folder
         temp_dir = self._config.resolved_temp_dir()
 
