@@ -710,6 +710,89 @@ def test_supervisor_once_mode_exit_codes(tmp_path: Path) -> None:
     executor.run_once.assert_not_called()
 
 
+def test_delete_runner_and_cleanup_offline_runners(rsa_keypair: tuple[str, str]) -> None:
+    private_pem, _ = rsa_keypair
+    session = Mock(spec=requests.Session)
+    session.post.return_value = _mock_response(
+        201,
+        {"token": "ghs_tok", "expires_at": "2099-01-01T00:00:00Z"},
+    )
+    session.get.return_value = _mock_response(
+        200,
+        {
+            "runners": [
+                {"id": 101, "name": "linux-worker-1-aaaa1111", "status": "offline", "busy": False},
+                {"id": 102, "name": "linux-worker-1-bbbb2222", "status": "online", "busy": False},
+                {"id": 103, "name": "linux-worker-1-cccc3333", "status": "offline", "busy": True},
+                {"id": 104, "name": "linux-worker-10-dddd4444", "status": "offline", "busy": False},
+                {"id": 105, "name": "linux-worker-1-eeee5555", "status": "offline", "busy": False},
+            ]
+        },
+    )
+    session.delete.side_effect = [
+        _mock_response(204),
+        _mock_response(404),
+    ]
+
+    client = GitHubAppClient(
+        client_id=DEFAULT_CLIENT_ID,
+        private_key=private_pem,
+        installation_id=DEFAULT_INSTALLATION_ID,
+        session=session,
+    )
+
+    deleted = client.cleanup_offline_runners(name_prefix="linux-worker-1", org="halide")
+    assert deleted == 1
+    assert session.delete.call_count == 2
+    assert session.delete.call_args_list[0].args[0].endswith("/orgs/halide/actions/runners/101")
+    assert session.delete.call_args_list[1].args[0].endswith("/orgs/halide/actions/runners/105")
+
+
+def test_supervisor_cleans_up_stale_runners_on_startup_and_shutdown(tmp_path: Path) -> None:
+    key_path = tmp_path / "key.pem"
+    key_path.write_text("dummy", encoding="utf-8")
+    config = SupervisorConfig(
+        mode="linux-docker",
+        runner_name="linux-worker-1",
+        org="halide",
+        private_key_path=key_path,
+        labels=DEFAULT_LINUX_LABELS,
+        once=True,
+        linux_docker=LinuxDockerConfig(),
+    )
+
+    github_client = Mock(spec=GitHubAppClient)
+    github_client.cleanup_offline_runners.return_value = 2
+    github_client.generate_jitconfig.return_value = JitConfig(
+        runner_id=777,
+        runner_name="linux-worker-1-deadbeef",
+        encoded_jit_config="JIT",
+    )
+    github_client.delete_runner.return_value = True
+
+    executor = Mock()
+    executor.run_once.return_value = ExecutionResult(exit_code=143, terminated_by_signal=True)
+
+    supervisor = RunnerSupervisor(
+        config,
+        github_client,
+        executor,
+        health_check=lambda: GpuHealthResult(healthy=True, reason="ok"),
+    )
+
+    assert supervisor.run_forever() == 0
+    github_client.cleanup_offline_runners.assert_called_once_with(
+        name_prefix="linux-worker-1",
+        repo=None,
+        org="halide",
+    )
+    github_client.delete_runner.assert_called_once_with(
+        runner_id=777,
+        repo=None,
+        org="halide",
+    )
+
+
 # ── CLI argument parsing tests ────────────────────────────────────────────────
 
 

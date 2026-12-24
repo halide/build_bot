@@ -71,6 +71,43 @@ class RunnerSupervisor:
         if hasattr(signal, "SIGTERM"):
             signal.signal(signal.SIGTERM, _handler)
 
+    def _target_scope(self) -> tuple[str | None, str | None]:
+        if self._config.org is not None:
+            return None, self._config.org
+        return self._config.repo, None
+
+    def _cleanup_runner_best_effort(self, runner_id: int, runner_name: str) -> None:
+        if runner_id <= 0:
+            return
+        repo, org = self._target_scope()
+        try:
+            removed = self._github_client.delete_runner(runner_id=runner_id, repo=repo, org=org)
+            if removed is True:
+                logger.info("Removed unused ephemeral runner registration %s (id=%s)", runner_name, runner_id)
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning("Failed to remove runner registration %s (id=%s): %s", runner_name, runner_id, exc)
+
+    def _cleanup_stale_offline_runners_best_effort(self) -> None:
+        repo, org = self._target_scope()
+        try:
+            deleted = self._github_client.cleanup_offline_runners(
+                name_prefix=self._config.runner_name,
+                repo=repo,
+                org=org,
+            )
+            if isinstance(deleted, int) and deleted > 0:
+                logger.info(
+                    "Cleaned up %d stale offline runner registration(s) for %s",
+                    deleted,
+                    self._config.runner_name,
+                )
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning(
+                "Failed to sweep stale offline runners for %s: %s",
+                self._config.runner_name,
+                exc,
+            )
+
     def run_cycle(self) -> bool:
         """Run one pre-flight -> JIT mint -> execute cycle.
 
@@ -129,10 +166,12 @@ class RunnerSupervisor:
                 self._consecutive_failures,
                 exc,
             )
+            self._cleanup_runner_best_effort(jit_config.runner_id, jit_config.runner_name)
             return False
 
         if result.terminated_by_signal:
             logger.info("Runner %s stopped due to supervisor shutdown", jit_config.runner_name)
+            self._cleanup_runner_best_effort(jit_config.runner_id, jit_config.runner_name)
             return True
 
         if result.exit_code == 0:
@@ -147,6 +186,7 @@ class RunnerSupervisor:
             result.exit_code,
             self._consecutive_failures,
         )
+        self._cleanup_runner_best_effort(jit_config.runner_id, jit_config.runner_name)
         post_health = self._health_check()
         if not post_health.healthy:
             logger.error("Post-failure GPU health check FAILED: %s", post_health.reason)
@@ -163,6 +203,8 @@ class RunnerSupervisor:
             f"org:{self._config.org}" if self._config.org else f"repo:{self._config.repo}",
             ",".join(self._config.labels),
         )
+        if not self._shutdown_event.is_set():
+            self._cleanup_stale_offline_runners_best_effort()
         while not self._shutdown_event.is_set():
             ok = self.run_cycle()
             if self._config.once:

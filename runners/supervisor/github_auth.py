@@ -171,6 +171,40 @@ class GitHubAppClient:
         logger.debug("Minted fresh GitHub App installation access token for installation %s", self._installation_id)
         return token
 
+    def _runners_base_url(self, *, repo: str | None = None, org: str | None = None) -> str:
+        if org:
+            return f"{self._api_base_url}/orgs/{org}/actions/runners"
+        if repo:
+            return f"{self._api_base_url}/repos/{repo}/actions/runners"
+        raise ValueError("Either repo or org must be provided")
+
+    def _request_with_token_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        json_body: Mapping[str, str | int | list[str]] | None = None,
+        params: Mapping[str, str | int] | None = None,
+    ) -> requests.Response:
+        def send(*, force_refresh: bool) -> requests.Response:
+            token = self.get_installation_token(force_refresh=force_refresh)
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            }
+            if method == "POST":
+                return self._session.post(url, headers=headers, json=json_body, timeout=self._timeout_seconds)
+            if method == "DELETE":
+                return self._session.delete(url, headers=headers, timeout=self._timeout_seconds)
+            return self._session.get(url, headers=headers, params=params, timeout=self._timeout_seconds)
+
+        response = send(force_refresh=False)
+        if response.status_code == 401:
+            logger.info("Installation token rejected with 401; refreshing and retrying %s %s", method, url)
+            response = send(force_refresh=True)
+        return response
+
     def generate_jitconfig(
         self,
         *,
@@ -182,13 +216,7 @@ class GitHubAppClient:
         work_folder: str = DEFAULT_WORK_FOLDER,
     ) -> JitConfig:
         """Request a single-use ephemeral runner JIT configuration from GitHub."""
-        if org:
-            url = f"{self._api_base_url}/orgs/{org}/actions/runners/generate-jitconfig"
-        elif repo:
-            url = f"{self._api_base_url}/repos/{repo}/actions/runners/generate-jitconfig"
-        else:
-            raise ValueError("Either repo or org must be provided to generate_jitconfig")
-
+        url = f"{self._runners_base_url(repo=repo, org=org)}/generate-jitconfig"
         body = {
             "name": name,
             "runner_group_id": runner_group_id,
@@ -196,11 +224,7 @@ class GitHubAppClient:
             "work_folder": work_folder,
         }
 
-        response = self._post_jitconfig(url, body, force_refresh=False)
-        if response.status_code == 401:
-            logger.info("Installation token rejected with 401; refreshing and retrying generate-jitconfig")
-            response = self._post_jitconfig(url, body, force_refresh=True)
-
+        response = self._request_with_token_retry("POST", url, json_body=body)
         _raise_for_status(response)
         data = response.json()
         encoded = data.get("encoded_jit_config")
@@ -216,21 +240,63 @@ class GitHubAppClient:
             encoded_jit_config=encoded,
         )
 
-    def _post_jitconfig(
+    def delete_runner(
         self,
-        url: str,
-        body: Mapping[str, str | int | list[str]],
         *,
-        force_refresh: bool,
-    ) -> requests.Response:
-        token = self.get_installation_token(force_refresh=force_refresh)
-        return self._session.post(
-            url,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": GITHUB_API_VERSION,
-            },
-            json=body,
-            timeout=self._timeout_seconds,
-        )
+        runner_id: int,
+        repo: str | None = None,
+        org: str | None = None,
+    ) -> bool:
+        """Delete a self-hosted runner registration by ID.
+
+        Returns True if deleted, or False if the runner was already removed (HTTP 404).
+        """
+        if runner_id <= 0:
+            return False
+        url = f"{self._runners_base_url(repo=repo, org=org)}/{runner_id}"
+        response = self._request_with_token_retry("DELETE", url)
+        if response.status_code == 404:
+            return False
+        _raise_for_status(response)
+        return True
+
+    def cleanup_offline_runners(
+        self,
+        *,
+        name_prefix: str,
+        repo: str | None = None,
+        org: str | None = None,
+    ) -> int:
+        """Delete stale offline, non-busy runners belonging to this host prefix."""
+        cleaned = name_prefix.strip()
+        if not cleaned:
+            return 0
+        base_url = self._runners_base_url(repo=repo, org=org)
+        deleted = 0
+        page = 1
+        while page <= 10:
+            response = self._request_with_token_retry("GET", base_url, params={"per_page": 100, "page": page})
+            _raise_for_status(response)
+            data = response.json()
+            runners = data.get("runners", [])
+            if not isinstance(runners, list):
+                break
+            for runner in runners:
+                if not isinstance(runner, Mapping):
+                    continue
+                name = str(runner.get("name", ""))
+                if name != cleaned and not name.startswith(f"{cleaned}-"):
+                    continue
+                if runner.get("status") != "offline" or runner.get("busy", False):
+                    continue
+                runner_id = int(runner.get("id", 0))
+                try:
+                    if self.delete_runner(runner_id=runner_id, repo=repo, org=org):
+                        deleted += 1
+                        logger.info("Deleted stale offline runner %s (id=%s)", name, runner_id)
+                except requests.RequestException as exc:
+                    logger.warning("Failed to delete stale runner %s (id=%s): %s", name, runner_id, exc)
+            if len(runners) < 100:
+                break
+            page += 1
+        return deleted
