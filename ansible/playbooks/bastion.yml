@@ -1,0 +1,60 @@
+---
+# Configure and harden buildbot.halide-lang.org as the Tailscale SSH jump host.
+#
+# Note: OpenSSH's PermitOpen matches the literal hostname requested by the
+# client (not the DNS-resolved IP), so the hostnames below must match the
+# MagicDNS names in ansible/inventory.yml and maintainer ~/.ssh/config files.
+
+- name: Configure Halide SSH jump host (bastion)
+  hosts: bastion
+  become: true
+  gather_facts: false
+  vars:
+    jump_permit_open:
+      - linux-worker-1:22
+      - linux-worker-4:22
+      - win-worker-3:22
+      - win-worker-4:22
+      - win-worker-3:3389
+      - win-worker-4:3389
+  handlers:
+    - name: Reload ssh
+      ansible.builtin.service:
+        name: ssh
+        state: reloaded
+
+  tasks:
+    - name: Ensure tailscaled service is enabled and running
+      ansible.builtin.systemd_service:
+        name: tailscaled
+        state: started
+        enabled: true
+
+    - name: Install hardened SSH jump-host drop-in config
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/90-halide-jump.conf
+        owner: root
+        group: root
+        mode: "0644"
+        validate: "/usr/sbin/sshd -t -f %s"
+        content: |
+          # Managed by halide/build_bot ansible/playbooks/bastion.yml
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          AllowAgentForwarding no
+          AllowTcpForwarding local
+          PermitOpen {{ jump_permit_open | join(' ') }}
+      notify: Reload ssh
+
+    - name: Check Tailscale connectivity
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - status
+          - --peers=true
+      register: ts_status
+      changed_when: false
+
+    - name: Print Tailscale status
+      ansible.builtin.debug:
+        msg: "{{ ts_status.stdout_lines }}"

@@ -1,0 +1,50 @@
+---
+# Rolling reboot of GPU runners (one host per OS at a time) followed by a
+# post-boot nvidia-smi health check.
+#
+# Always target specific host(s) with --limit unless you intend to reboot the
+# whole fleet, e.g.:
+#   ansible-playbook playbooks/reboot.yml --limit win-worker-4
+
+- name: Rolling reboot of Linux GPU runners
+  hosts: linux_runners
+  serial: 1
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Reboot Linux host
+      ansible.builtin.reboot:
+        reboot_timeout: 300
+
+    - name: Verify NVIDIA GPU after reboot
+      ansible.builtin.command:
+        argv:
+          - nvidia-smi
+          - --query-gpu=name,driver_version,temperature.gpu
+          - --format=csv,noheader
+      register: gpu_check
+      changed_when: false
+
+    - name: Print post-reboot GPU status
+      ansible.builtin.debug:
+        msg: "{{ gpu_check.stdout }}"
+
+- name: Rolling reboot of Windows GPU runners
+  hosts: windows_runners
+  serial: 1
+  gather_facts: false
+  tasks:
+    - name: Reboot Windows host
+      ansible.windows.win_reboot:
+        reboot_timeout: 600
+
+    - name: Verify NVIDIA GPU after reboot
+      ansible.windows.win_powershell:
+        script: |
+          $Ansible.Changed = $false
+          & nvidia-smi --query-gpu=name,driver_version,temperature.gpu --format=csv,noheader
+      register: gpu_check
+
+    - name: Print post-reboot GPU status
+      ansible.builtin.debug:
+        msg: "{{ gpu_check.output }}"
