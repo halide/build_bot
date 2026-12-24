@@ -1,0 +1,198 @@
+---
+# Rolling OS security & kernel updates for Linux GPU runners and the bastion.
+#
+# Runs one host at a time (`serial: 1`) using `apt-get upgrade --with-new-pkgs`
+# so new kernel ABI packages install cleanly without ever removing existing
+# NVIDIA or Docker packages. Reboots automatically when /var/run/reboot-required
+# is present, verifies GPU/Docker/runner health after boot, and only then prunes
+# superseded kernels via `apt-get autoremove`.
+#
+# The bastion play runs last so rebooting the jump host never disrupts in-flight
+# ProxyCommand connections to the GPU workers.
+#
+# Optional extra vars:
+#   -e reboot_if_required=false   Skip automatic reboot even if required
+#   -e apt_autoremove=false       Skip post-health-check apt-get autoremove
+
+- name: Rolling OS update of Linux GPU runners
+  hosts: linux_runners
+  serial: 1
+  become: true
+  gather_facts: false
+  vars:
+    reboot_if_required: true
+    apt_autoremove: true
+  tasks:
+    - name: Update APT cache and upgrade packages safely (including new kernel ABIs)
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          apt-get update
+          apt-get upgrade --with-new-pkgs -y \
+            -o Dpkg::Options::=--force-confdef \
+            -o Dpkg::Options::=--force-confold
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+        NEEDRESTART_MODE: a
+      register: apt_upgrade
+      changed_when: "'0 upgraded, 0 newly installed' not in apt_upgrade.stdout"
+
+    - name: Check whether a reboot is required
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required
+
+    - name: Reboot host when required by kernel or core library updates
+      ansible.builtin.reboot:
+        reboot_timeout: 300
+      when: reboot_required.stat.exists and (reboot_if_required | bool)
+
+    - name: Verify NVIDIA GPU after update/reboot
+      ansible.builtin.command:
+        argv:
+          - nvidia-smi
+          - --query-gpu=name,driver_version,temperature.gpu
+          - --format=csv,noheader
+      register: gpu_check
+      changed_when: false
+
+    - name: Verify Docker is still using cgroupfs cgroup driver
+      ansible.builtin.command:
+        argv:
+          - docker
+          - info
+          - --format
+          - "{{ '{{.CgroupDriver}}' }}"
+      register: docker_cgroup
+      changed_when: false
+      failed_when: docker_cgroup.rc != 0 or (docker_cgroup.stdout | trim) != 'cgroupfs'
+
+    - name: Ensure halide-gpu-runner supervisor service is active
+      ansible.builtin.systemd_service:
+        name: halide-gpu-runner.service
+        state: started
+        enabled: true
+
+    - name: Check whether beszel-agent service is installed
+      ansible.builtin.stat:
+        path: /etc/systemd/system/beszel-agent.service
+      register: beszel_unit
+
+    - name: Ensure beszel-agent service is active when installed
+      ansible.builtin.systemd_service:
+        name: beszel-agent.service
+        state: started
+        enabled: true
+      when: beszel_unit.stat.exists
+
+    - name: Prune superseded kernels and unused packages after post-boot checks pass
+      ansible.builtin.command:
+        argv:
+          - apt-get
+          - autoremove
+          - -y
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+        NEEDRESTART_MODE: a
+      register: apt_autoremove_out
+      changed_when: "'0 to remove' not in apt_autoremove_out.stdout"
+      when: apt_autoremove | bool
+
+    - name: Collect running kernel version
+      ansible.builtin.command:
+        argv:
+          - uname
+          - -r
+      register: kernel_ver
+      changed_when: false
+
+    - name: Print Linux runner update summary
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: kernel={{ kernel_ver.stdout | trim }},
+          gpu={{ gpu_check.stdout | trim }},
+          rebooted={{ reboot_required.stat.exists and (reboot_if_required | bool) }}
+
+- name: OS update of bastion jump host
+  hosts: bastion
+  serial: 1
+  become: true
+  gather_facts: false
+  vars:
+    reboot_if_required: true
+    apt_autoremove: true
+  tasks:
+    - name: Update APT cache and upgrade packages safely (including new kernel ABIs)
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          apt-get update
+          apt-get upgrade --with-new-pkgs -y \
+            -o Dpkg::Options::=--force-confdef \
+            -o Dpkg::Options::=--force-confold
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+        NEEDRESTART_MODE: a
+      register: bastion_apt_upgrade
+      changed_when: "'0 upgraded, 0 newly installed' not in bastion_apt_upgrade.stdout"
+
+    - name: Check whether a reboot is required
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: bastion_reboot_required
+
+    - name: Reboot bastion when required by kernel or core library updates
+      ansible.builtin.reboot:
+        reboot_timeout: 300
+      when: bastion_reboot_required.stat.exists and (reboot_if_required | bool)
+
+    - name: Ensure tailscaled and ssh services are active
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+      loop:
+        - tailscaled
+        - ssh
+
+    - name: Verify Caddy and Beszel Compose services are running
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - -f
+          - /home/ubuntu/build_bot/docker-compose.yml
+          - ps
+          - --format
+          - "{{ '{{.Name}}: {{.Status}}' }}"
+      register: bastion_compose
+      changed_when: false
+
+    - name: Prune superseded kernels and unused packages after post-boot checks pass
+      ansible.builtin.command:
+        argv:
+          - apt-get
+          - autoremove
+          - -y
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+        NEEDRESTART_MODE: a
+      register: bastion_autoremove_out
+      changed_when: "'0 to remove' not in bastion_autoremove_out.stdout"
+      when: apt_autoremove | bool
+
+    - name: Collect running kernel version
+      ansible.builtin.command:
+        argv:
+          - uname
+          - -r
+      register: bastion_kernel
+      changed_when: false
+
+    - name: Print bastion update summary
+      ansible.builtin.debug:
+        msg:
+          - "{{ inventory_hostname }}: kernel={{ bastion_kernel.stdout | trim }}, rebooted={{ bastion_reboot_required.stat.exists and (reboot_if_required | bool) }}"
+          - "{{ bastion_compose.stdout_lines }}"

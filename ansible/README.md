@@ -88,11 +88,16 @@ uv run --group ops ansible-playbook playbooks/bastion.yml
 # (auto-reads Beszel Hub's public key from halide-bastion)
 uv run --group ops ansible-playbook playbooks/beszel-agents.yml
 
+# Rolling Linux OS/kernel updates (one host at a time, reboots only if required,
+# then verifies nvidia-smi / Docker / supervisor health before autoremove)
+uv run --group ops ansible-playbook playbooks/os-update.yml -K
+uv run --group ops ansible-playbook playbooks/os-update.yml --limit linux_runners -K
+
 # Safe rolling reboot + post-boot GPU check (always scope with --limit unless intended)
 uv run --group ops ansible-playbook playbooks/reboot.yml --limit win-worker-4
 ```
 
-*(Pass `-K` / `--ask-become-pass` for playbooks that use `sudo` on Linux/bastion — `upgrade-runners.yml`, `bastion.yml`, `reboot.yml` — unless `NOPASSWD` sudo is configured.)*
+*(Pass `-K` / `--ask-become-pass` for playbooks that use `sudo` on Linux/bastion — `upgrade-runners.yml`, `beszel-agents.yml`, `os-update.yml`, `bastion.yml`, `reboot.yml` — unless `NOPASSWD` sudo is configured.)*
 
 ## Windows OpenSSH Notes
 
