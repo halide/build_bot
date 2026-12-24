@@ -38,7 +38,7 @@ from supervisor.github_auth import (
     make_runner_instance_name,
 )
 from supervisor.health import GpuHealthResult, GpuInfo, check_nvidia_gpu, parse_driver_version
-from supervisor.loop import RunnerSupervisor
+from supervisor.loop import EXIT_CIRCUIT_BREAKER, RunnerSupervisor
 
 
 @pytest.fixture(scope="module")
@@ -807,6 +807,147 @@ def test_supervisor_cleans_up_stale_runners_on_startup_and_shutdown(tmp_path: Pa
         repo=None,
         org="halide",
     )
+
+
+def test_supervisor_treats_exit_0_with_unused_registration_as_failure_and_trips_circuit_breaker(
+    tmp_path: Path,
+) -> None:
+    key_path = tmp_path / "key.pem"
+    key_path.write_text("dummy", encoding="utf-8")
+    config = SupervisorConfig(
+        mode="windows-native",
+        runner_name="win-worker-3",
+        org="halide",
+        private_key_path=key_path,
+        labels=DEFAULT_WINDOWS_LABELS,
+        max_consecutive_failures=3,
+        backoff=BackoffConfig(initial_seconds=10.0, max_seconds=60.0, multiplier=2.0),
+        windows_native=WindowsNativeConfig(runner_dir=tmp_path),
+    )
+
+    github_client = Mock(spec=GitHubAppClient)
+    github_client.cleanup_offline_runners.return_value = 0
+    github_client.generate_jitconfig.side_effect = [
+        JitConfig(runner_id=100 + i, runner_name=f"win-worker-3-{i}", encoded_jit_config="JIT") for i in range(5)
+    ]
+    # Returning True from delete_runner proves the runner exited 0 (e.g. run.cmd
+    # masking UnauthorizedAccessException) without ever consuming its JIT config.
+    github_client.delete_runner.return_value = True
+
+    executor = Mock()
+    executor.run_once.return_value = ExecutionResult(exit_code=0)
+
+    recorded_sleeps: list[float] = []
+    supervisor = RunnerSupervisor(
+        config,
+        github_client,
+        executor,
+        health_check=lambda: GpuHealthResult(healthy=True, reason="RTX 2080 healthy"),
+        sleep_fn=lambda seconds, _evt: (recorded_sleeps.append(seconds), False)[1],
+    )
+
+    rc = supervisor.run_forever()
+    assert rc == EXIT_CIRCUIT_BREAKER
+    assert executor.run_once.call_count == 3
+    assert github_client.delete_runner.call_count == 3
+    # Sleeps occur after failure #1 (10s) and failure #2 (20s); failure #3 trips breaker immediately.
+    assert recorded_sleeps == [10.0, 20.0]
+
+
+def test_supervisor_fast_unverified_exit_0_counts_as_failure(tmp_path: Path) -> None:
+    key_path = tmp_path / "key.pem"
+    key_path.write_text("dummy", encoding="utf-8")
+    config = SupervisorConfig(
+        mode="linux-docker",
+        runner_name="linux-worker-1",
+        org="halide",
+        private_key_path=key_path,
+        labels=DEFAULT_LINUX_LABELS,
+        max_consecutive_failures=2,
+        backoff=BackoffConfig(initial_seconds=5.0, max_seconds=20.0, multiplier=2.0),
+        linux_docker=LinuxDockerConfig(),
+    )
+
+    github_client = Mock(spec=GitHubAppClient)
+    github_client.cleanup_offline_runners.return_value = 0
+    github_client.generate_jitconfig.return_value = JitConfig(
+        runner_id=50,
+        runner_name="linux-worker-1-abcd",
+        encoded_jit_config="JIT",
+    )
+    # Simulate DELETE API failing during a sub-second crash masked as exit 0.
+    github_client.delete_runner.side_effect = requests.ConnectionError("transient api error")
+
+    executor = Mock()
+    executor.run_once.return_value = ExecutionResult(exit_code=0)
+
+    clock_values = iter([100.0, 100.4, 105.0, 105.3])
+    recorded_sleeps: list[float] = []
+    supervisor = RunnerSupervisor(
+        config,
+        github_client,
+        executor,
+        health_check=lambda: GpuHealthResult(healthy=True, reason="ok"),
+        sleep_fn=lambda seconds, _evt: (recorded_sleeps.append(seconds), False)[1],
+        clock_fn=lambda: next(clock_values),
+    )
+
+    rc = supervisor.run_forever()
+    assert rc == EXIT_CIRCUIT_BREAKER
+    assert executor.run_once.call_count == 2
+    assert recorded_sleeps == [5.0]
+
+
+def test_supervisor_real_completed_job_resets_failure_counter(tmp_path: Path) -> None:
+    key_path = tmp_path / "key.pem"
+    key_path.write_text("dummy", encoding="utf-8")
+    config = SupervisorConfig(
+        mode="linux-docker",
+        runner_name="linux-worker-1",
+        org="halide",
+        private_key_path=key_path,
+        labels=DEFAULT_LINUX_LABELS,
+        max_consecutive_failures=2,
+        linux_docker=LinuxDockerConfig(),
+    )
+
+    github_client = Mock(spec=GitHubAppClient)
+    github_client.cleanup_offline_runners.return_value = 0
+    github_client.generate_jitconfig.return_value = JitConfig(
+        runner_id=60,
+        runner_name="linux-worker-1-ok",
+        encoded_jit_config="JIT",
+    )
+    # 1st attempt: unused registration removed (failure #1)
+    # 2nd attempt: 404 -> False (GitHub already removed ephemeral runner after real job -> resets!)
+    # 3rd attempt: unused registration removed (failure #1 again, should NOT trip breaker of 2)
+    delete_outcomes = iter([True, False, True])
+    github_client.delete_runner.side_effect = lambda **_kw: next(delete_outcomes)
+
+    shutdown_event = threading.Event()
+    recorded_sleeps: list[float] = []
+
+    def fake_sleep(seconds: float, _evt: threading.Event) -> bool:
+        recorded_sleeps.append(seconds)
+        if len(recorded_sleeps) >= 2:
+            shutdown_event.set()
+        return shutdown_event.is_set()
+
+    executor = Mock()
+    executor.run_once.return_value = ExecutionResult(exit_code=0)
+
+    supervisor = RunnerSupervisor(
+        config,
+        github_client,
+        executor,
+        health_check=lambda: GpuHealthResult(healthy=True, reason="ok"),
+        sleep_fn=fake_sleep,
+        shutdown_event=shutdown_event,
+    )
+
+    assert supervisor.run_forever() == 0
+    assert executor.run_once.call_count == 3
+    assert recorded_sleeps == [10.0, 10.0]
 
 
 # ── CLI argument parsing tests ────────────────────────────────────────────────

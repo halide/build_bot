@@ -21,6 +21,7 @@ DEFAULT_WINDOWS_LABELS: tuple[str, ...] = ("self-hosted", "windows", "x64", "gpu
 DEFAULT_DOCKER_IMAGE = "halide-gpu-runner:latest"
 DEFAULT_DOCKER_SHM_SIZE = "2g"
 DEFAULT_NVIDIA_DRIVER_CAPABILITIES = "compute,utility,graphics"
+DEFAULT_MAX_CONSECUTIVE_FAILURES = 5
 
 type RunnerMode = Literal["linux-docker", "windows-native"]
 
@@ -98,6 +99,7 @@ class SupervisorConfig:
     nvidia_smi_timeout_seconds: float = 15.0
     unique_name_suffix: bool = True
     once: bool = False
+    max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES
     backoff: BackoffConfig = field(default_factory=BackoffConfig)
     linux_docker: LinuxDockerConfig | None = None
     windows_native: WindowsNativeConfig | None = None
@@ -107,6 +109,8 @@ class SupervisorConfig:
             raise ValueError("runner_name must not be empty")
         if not self.labels:
             raise ValueError("labels must contain at least one entry")
+        if self.max_consecutive_failures < 0:
+            raise ValueError("max_consecutive_failures must be >= 0")
         if self.org is None and "/" not in self.repo:
             raise ValueError(f"repo must be in 'owner/repo' format, got {self.repo!r}")
         if self.mode == "linux-docker" and self.linux_docker is None:
