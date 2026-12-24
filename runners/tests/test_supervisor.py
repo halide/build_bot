@@ -918,11 +918,11 @@ def test_supervisor_real_completed_job_resets_failure_counter(tmp_path: Path) ->
         runner_name="linux-worker-1-ok",
         encoded_jit_config="JIT",
     )
-    # 1st attempt: unused registration removed (failure #1)
-    # 2nd attempt: 404 -> False (GitHub already removed ephemeral runner after real job -> resets!)
-    # 3rd attempt: unused registration removed (failure #1 again, should NOT trip breaker of 2)
-    delete_outcomes = iter([True, False, True])
-    github_client.delete_runner.side_effect = lambda **_kw: next(delete_outcomes)
+    # 1st attempt: fast exit + unused registration removed (failure #1)
+    # 2nd attempt: long-running real job (120s) completes cleanly without calling delete_runner -> resets!
+    # 3rd attempt: fast exit + unused registration removed (failure #1 again, should NOT trip breaker of 2)
+    github_client.delete_runner.return_value = True
+    clock_values = iter([0.0, 2.0, 10.0, 130.0, 140.0, 141.5])
 
     shutdown_event = threading.Event()
     recorded_sleeps: list[float] = []
@@ -942,11 +942,14 @@ def test_supervisor_real_completed_job_resets_failure_counter(tmp_path: Path) ->
         executor,
         health_check=lambda: GpuHealthResult(healthy=True, reason="ok"),
         sleep_fn=fake_sleep,
+        clock_fn=lambda: next(clock_values),
         shutdown_event=shutdown_event,
     )
 
     assert supervisor.run_forever() == 0
     assert executor.run_once.call_count == 3
+    # delete_runner must only be called for the two fast exits, NOT the 120s completed job.
+    assert github_client.delete_runner.call_count == 2
     assert recorded_sleeps == [10.0, 10.0]
 
 
