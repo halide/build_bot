@@ -1,0 +1,32 @@
+// Tailscale ACL policy for the Halide GPU CI fleet.
+// Paste into Tailscale Admin Console -> Access Controls.
+//
+// Design goals:
+// - Tagged devices automatically have key expiry disabled so unattended CI
+//   hosts never fall off the tailnet every 180 days.
+// - Strict one-way access: only the SSH/monitoring bastion (`tag:bastion`)
+//   may initiate connections to GPU runners (`tag:gpu-runner`).
+// - Runners cannot talk to each other or initiate connections back to the
+//   bastion, containing blast radius if a CI job were ever compromised.
+{
+	"tagOwners": {
+		"tag:bastion":    ["autogroup:admin"],
+		"tag:gpu-runner": ["autogroup:admin"],
+	},
+
+	"acls": [
+		{
+			// Bastion -> GPU runners:
+			// - 22:    OpenSSH (maintainer ProxyJump + Ansible fleet management)
+			// - 3389:  Optional RDP tunnel to Windows Pro hosts
+			// - 45876: Beszel Hub -> Beszel Agent metrics pull
+			"action": "accept",
+			"src":    ["tag:bastion"],
+			"dst": [
+				"tag:gpu-runner:22",
+				"tag:gpu-runner:3389",
+				"tag:gpu-runner:45876",
+			],
+		},
+	],
+}

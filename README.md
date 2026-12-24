@@ -11,6 +11,10 @@ GPU CI jobs now run on [GitHub Actions](https://github.com/halide/Halide/actions
 - **[`runners/`](runners/README.md):** Ephemeral self-hosted GitHub Actions GPU
   runner supervisor, Linux Docker image, and automated Linux/Windows host
   provisioning and upgrade scripts.
+- **[`ansible/`](ansible/README.md) & [`tailscale/`](tailscale/policy.hujson):**
+  Tailscale ACL policy and thin Ansible fleet playbooks (health snapshots,
+  rolling runner upgrades, bastion SSH hardening, and rolling reboots) over
+  `ProxyJump` through `buildbot.halide-lang.org`.
 - **[`docker-compose.yml`](docker-compose.yml) & [`caddy/`](caddy/Caddyfile):**
   [Caddy] reverse proxy with automatic HTTPS deployed on
   `buildbot.halide-lang.org` via GitHub Actions on pushes to `master`.

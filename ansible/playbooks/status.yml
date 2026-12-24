@@ -1,0 +1,85 @@
+---
+- name: Check bastion health
+  hosts: bastion
+  gather_facts: false
+  tasks:
+    - name: Collect Tailscale, Docker Compose, and disk status
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          echo "=== git ==="
+          git -C ~/build_bot rev-parse --short HEAD 2>/dev/null || echo "n/a"
+          echo "=== disk ==="
+          df -h / | tail -n 1
+          echo "=== docker compose ==="
+          {% raw %}docker compose -f ~/build_bot/docker-compose.yml ps --format "table {{.Name}}\t{{.Status}}" 2>/dev/null || echo "n/a"{% endraw %}
+          echo "=== tailscale ==="
+          tailscale status --peers=true 2>/dev/null || echo "tailscale not running"
+      register: bastion_status
+      changed_when: false
+
+    - name: Print bastion status
+      ansible.builtin.debug:
+        msg: "{{ bastion_status.stdout_lines }}"
+
+- name: Check Linux GPU runner health
+  hosts: linux_runners
+  gather_facts: false
+  tasks:
+    - name: Collect GPU, supervisor, Docker, and disk status
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          echo "=== gpu ==="
+          nvidia-smi --query-gpu=name,driver_version,memory.total,temperature.gpu,pstate --format=csv,noheader
+          echo "=== supervisor ==="
+          systemctl is-active halide-gpu-runner.service || true
+          echo "=== docker ==="
+          {% raw %}echo "cgroup_driver=$(docker info --format '{{.CgroupDriver}}' 2>/dev/null || echo unknown)"
+          docker ps --format '{{.Names}} ({{.Status}})' 2>/dev/null || true{% endraw %}
+          echo "=== disk ==="
+          df -h / | tail -n 1
+          echo "=== build_bot ==="
+          git -C /opt/halide-build-bot rev-parse --short HEAD 2>/dev/null || echo "n/a"
+      register: linux_status
+      changed_when: false
+
+    - name: Print Linux runner status
+      ansible.builtin.debug:
+        msg: "{{ linux_status.stdout_lines }}"
+
+- name: Check Windows GPU runner health
+  hosts: windows_runners
+  gather_facts: false
+  tasks:
+    - name: Collect GPU, supervisor, clock, and disk status
+      ansible.windows.win_powershell:
+        script: |
+          $ErrorActionPreference = "Continue"
+          $gpu = (& nvidia-smi --query-gpu=name,driver_version,memory.total,temperature.gpu,pstate --format=csv,noheader 2>&1) -join "; "
+          $task = Get-ScheduledTask -TaskName "HalideGPURunnerSupervisor" -ErrorAction SilentlyContinue
+          $taskInfo = Get-ScheduledTaskInfo -TaskName "HalideGPURunnerSupervisor" -ErrorAction SilentlyContinue
+          $listeners = @(Get-Process -Name "Runner.Listener", "Runner.Worker" -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessName }) -join ","
+          $drive = Get-PSDrive -Name C
+          $freeGb = [math]::Round($drive.Free / 1GB, 1)
+          $gitRev = (& git -C C:\build_bot rev-parse --short HEAD 2>$null)
+          $skewSec = "n/a"
+          try {
+              $ghDate = [DateTimeOffset]::Parse((Invoke-WebRequest -Uri "https://api.github.com" -Method Head -UseBasicParsing -TimeoutSec 5).Headers["Date"])
+              $skewSec = [math]::Round(([DateTimeOffset]::UtcNow - $ghDate).TotalSeconds, 1)
+          } catch {}
+
+          $Ansible.Changed = $false
+          Write-Output "gpu=$gpu"
+          Write-Output "task_state=$($task.State) last_result=$($taskInfo.LastTaskResult)"
+          Write-Output "runner_procs=$(if ($listeners) { $listeners } else { 'none' })"
+          Write-Output "disk_c_free_gb=$freeGb"
+          Write-Output "clock_skew_sec=$skewSec"
+          Write-Output "build_bot_rev=$gitRev"
+      register: windows_status
+
+    - name: Print Windows runner status
+      ansible.builtin.debug:
+        msg: "{{ windows_status.output }}"

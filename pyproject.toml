@@ -8,6 +8,9 @@ dev = [
     "ruff~=0.16.0",
     "pre-commit~=4.2",
 ]
+ops = [
+    "ansible-core>=2.18",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["runners/tests"]

@@ -78,9 +78,26 @@ jobs:
       - name: Check Caddyfile formatting
         run: uvx --from caddy-bin caddy fmt --diff caddy/Caddyfile
 
+  ansible-syntax:
+    runs-on: ubuntu-slim
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Install Ansible collections
+        run: uv run --group ops ansible-galaxy collection install -r ansible/requirements.yml
+
+      - name: Validate inventory and playbook syntax
+        working-directory: ansible
+        run: |
+          uv run --group ops ansible-inventory --list >/dev/null
+          for pb in playbooks/*.yml; do
+            uv run --group ops ansible-playbook --syntax-check "$pb"
+          done
+
   deploy:
     name: Deploy to buildbot.halide-lang.org
-    needs: [ pytest, uv-lock, ruff, ty, bandit, codespell, vulture, caddy-fmt ]
+    needs: [ pytest, uv-lock, ruff, ty, bandit, codespell, vulture, caddy-fmt, ansible-syntax ]
     runs-on: ubuntu-slim
     if: github.repository == 'halide/build_bot' && github.ref == 'refs/heads/master'
     concurrency:
