@@ -272,7 +272,8 @@ class GitHubAppClient:
         if not cleaned:
             return 0
         base_url = self._runners_base_url(repo=repo, org=org)
-        deleted = 0
+        stale_runners: list[tuple[int, str]] = []
+        seen_ids: set[int] = set()
         page = 1
         while page <= 10:
             response = self._request_with_token_retry("GET", base_url, params={"per_page": 100, "page": page})
@@ -290,13 +291,19 @@ class GitHubAppClient:
                 if runner.get("status") != "offline" or runner.get("busy", False):
                     continue
                 runner_id = int(runner.get("id", 0))
-                try:
-                    if self.delete_runner(runner_id=runner_id, repo=repo, org=org):
-                        deleted += 1
-                        logger.info("Deleted stale offline runner %s (id=%s)", name, runner_id)
-                except requests.RequestException as exc:
-                    logger.warning("Failed to delete stale runner %s (id=%s): %s", name, runner_id, exc)
+                if runner_id > 0 and runner_id not in seen_ids:
+                    seen_ids.add(runner_id)
+                    stale_runners.append((runner_id, name))
             if len(runners) < 100:
                 break
             page += 1
+
+        deleted = 0
+        for runner_id, name in stale_runners:
+            try:
+                if self.delete_runner(runner_id=runner_id, repo=repo, org=org):
+                    deleted += 1
+                    logger.info("Deleted stale offline runner %s (id=%s)", name, runner_id)
+            except requests.RequestException as exc:
+                logger.warning("Failed to delete stale runner %s (id=%s): %s", name, runner_id, exc)
         return deleted

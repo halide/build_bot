@@ -19,9 +19,11 @@ logger = logging.getLogger(__name__)
 # systemd (RestartPreventExitStatus=78) does not restart a persistently broken host.
 EXIT_CIRCUIT_BREAKER = 78
 
-# If a runner exits 0 faster than this AND we cannot confirm via GitHub API that
-# it actually consumed its ephemeral registration, treat it as a startup crash.
-_FAST_EXIT_UNVERIFIED_SECONDS = 5.0
+# GitHub's run.cmd / run.sh wrappers map fatal Runner.Listener errors to exit 0.
+# Runs that exit 0 faster than this threshold are verified against GitHub's API
+# so startup crash loops are caught without false-positiving on real completed jobs
+# (whose ephemeral registrations GitHub purges asynchronously after exit).
+_FAST_EXIT_THRESHOLD_SECONDS = 15.0
 
 type HealthCheckFn = Callable[[], GpuHealthResult]
 type SleepFn = Callable[[float, threading.Event], bool]
@@ -197,19 +199,18 @@ class RunnerSupervisor:
             return True
 
         if result.exit_code == 0:
-            # GitHub's run.cmd / run.sh wrappers map fatal Runner.Listener errors
-            # (exit codes 1, 5, and unhandled exceptions) to exit code 0. For a real
-            # completed ephemeral job, GitHub deletes the registration automatically
-            # (DELETE -> 404/False); if the registration is still present (True), no
-            # job ran and the runner exited abnormally despite returning 0.
+            # GitHub deletes completed ephemeral runner registrations asynchronously
+            # after Runner.Listener exits, so DELETE can return 204 even after a real
+            # succeeded job. Only probe/treat exit 0 as a potential masked startup
+            # crash when the runner exited suspiciously quickly.
+            if elapsed >= _FAST_EXIT_THRESHOLD_SECONDS:
+                self._consecutive_failures = 0
+                logger.info("Ephemeral runner %s completed cleanly after %.1fs", jit_config.runner_name, elapsed)
+                return True
             removed = self._cleanup_runner_best_effort(jit_config.runner_id, jit_config.runner_name)
             if removed is False:
                 self._consecutive_failures = 0
-                logger.info("Ephemeral runner %s completed cleanly", jit_config.runner_name)
-                return True
-            if removed is None and elapsed >= _FAST_EXIT_UNVERIFIED_SECONDS:
-                self._consecutive_failures = 0
-                logger.info("Ephemeral runner %s exited 0 after %.1fs", jit_config.runner_name, elapsed)
+                logger.info("Ephemeral runner %s completed cleanly after %.1fs", jit_config.runner_name, elapsed)
                 return True
             self._consecutive_failures += 1
             logger.error(
