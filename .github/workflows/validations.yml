@@ -1,32 +1,19 @@
-name: Buildbot Validations
+name: CI Validations
 
 on:
   push:
   workflow_dispatch:
 
 jobs:
-  checkconfig:
-    name: buildbot checkconfig
+  pytest:
+    name: GPU runner supervisor tests
     runs-on: ubuntu-slim
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
 
-      - name: Test GitHub check reporting and GPU runner supervisor
-        run: uv run --package master pytest
-
       - name: Test standalone GPU runner supervisor package
         run: uv run --directory runners pytest
-
-      - name: Check config
-        run: |
-          openssl rand -hex 20 > secrets/buildbot_www_pass.txt
-          openssl rand -hex 20 > secrets/db_password.txt
-          echo "$GITHUB_TOKEN" > secrets/github_token.txt
-          openssl genrsa -out secrets/github_app_private_key.pem 2048
-          openssl rand -hex 20 > secrets/halide_bb_pass.txt
-          openssl rand -hex 20 > secrets/webhook_token.txt
-          uv run --package master --python 3.12 buildbot checkconfig master
 
   uv-lock:
     runs-on: ubuntu-slim
@@ -55,9 +42,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
 
-      - name: Type-check master config
-        run: uv run --package master ty check --error-on-warning master/master.cfg master/custom_steps.py
-
       - name: Type-check GPU runner supervisor
         run: uv run --directory runners ty check --error-on-warning supervisor tests
 
@@ -67,7 +51,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Run bandit
-        run: pipx run bandit -c pyproject.toml -r master/master.cfg master/custom_steps.py master/buildbot.tac worker/buildbot.tac runners/supervisor
+        run: pipx run bandit -c pyproject.toml -r runners/supervisor
 
   codespell:
     runs-on: ubuntu-slim
@@ -83,7 +67,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Run vulture
-        run: pipx run vulture master/master.cfg master/custom_steps.py master/buildbot.tac worker/buildbot.tac runners/supervisor
+        run: pipx run vulture runners/supervisor
 
   caddy-fmt:
     runs-on: ubuntu-slim
@@ -96,7 +80,7 @@ jobs:
 
   deploy:
     name: Deploy to buildbot.halide-lang.org
-    needs: [ checkconfig, uv-lock, ruff, ty, bandit, codespell, vulture, caddy-fmt ]
+    needs: [ pytest, uv-lock, ruff, ty, bandit, codespell, vulture, caddy-fmt ]
     runs-on: ubuntu-slim
     if: github.repository == 'halide/build_bot' && github.ref == 'refs/heads/master'
     concurrency:
@@ -113,11 +97,5 @@ jobs:
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           script: |
             cd ~/build_bot
-            BEFORE=$(git rev-parse HEAD)
             git pull
-            AFTER=$(git rev-parse HEAD)
-            BUILD_FLAG=""
-            if git diff --name-only "$BEFORE" "$AFTER" | grep -qE '^(master/|master\.sh|pyproject\.toml|uv\.lock)'; then
-              BUILD_FLAG="--build"
-            fi
-            docker compose up -d --remove-orphans $BUILD_FLAG
+            docker compose up -d --remove-orphans

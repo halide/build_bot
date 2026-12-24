@@ -4,14 +4,4 @@ venv/
 .venv/
 secrets/*.txt
 secrets/*.pem
-http.log
-twistd.hostname
-twistd.log
-twistd.log.*
-twistd.pid
-master.cfg.sample
-state.sqlite
-state.sqlite-shm
-state.sqlite-wal
-worker/llvm*
 *.pyc

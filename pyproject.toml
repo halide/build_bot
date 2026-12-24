@@ -10,31 +10,20 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["test", "runners/tests"]
-pythonpath = ["master", "runners"]
+testpaths = ["runners/tests"]
+pythonpath = ["runners"]
 
 [tool.ruff]
 line-length = 120
-extend-include = ["*.tac", "*.cfg"]
-
-[tool.ruff.lint]
-ignore = [
-    "F402", ## Import shadowed by loop variable (os)
-]
 
 [tool.ty.environment]
-extra-paths = ["master", "runners"]
+extra-paths = ["runners"]
 
 [tool.ty.src]
-include = ["master/custom_steps.py", "master/github_app_check_push.py", "runners/supervisor", "runners/tests"]
+include = ["runners/supervisor", "runners/tests"]
 
 [tool.bandit]
 targets = [
-    "master/master.cfg",
-    "master/custom_steps.py",
-    "master/github_app_check_push.py",
-    "master/buildbot.tac",
-    "worker/buildbot.tac",
     "runners/supervisor",
 ]
 skips = [
@@ -43,18 +32,9 @@ skips = [
 
 [tool.vulture]
 paths = [
-    "master/master.cfg",
-    "master/custom_steps.py",
-    "master/github_app_check_push.py",
-    "master/buildbot.tac",
-    "worker/buildbot.tac",
     "runners/supervisor",
 ]
 min_confidence = 80
 
 [tool.codespell]
 skip = ".venv,*.pyc,__pycache__,uv.lock"
-
-[tool.uv.workspace]
-members = ["master", "worker"]
-exclude = ["runners"]

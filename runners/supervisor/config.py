@@ -4,8 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-# Public identifiers for the existing "halide-ci" GitHub App installed on the halide org.
-# These are non-secret identifiers matching master/master.cfg.
+# Public non-secret identifiers for the "halide-ci" GitHub App installed on the halide org.
 DEFAULT_CLIENT_ID = "Iv23licXRWCliqhA0UNM"
 DEFAULT_INSTALLATION_ID = 114824380
 DEFAULT_API_BASE_URL = "https://api.github.com"

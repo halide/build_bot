@@ -312,11 +312,10 @@ sudo docker image prune -f
 
 ## Rotating the `halide-ci` GitHub App Private Key
 
-GitHub Apps support multiple active private keys simultaneously, allowing zero-downtime rotation across Buildbot `master` and all GPU runner hosts:
+GitHub Apps support multiple active private keys simultaneously, allowing zero-downtime rotation across all GPU runner hosts:
 
 1. **Generate a new key:** Open `halide-ci` in GitHub App settings -> **Private keys** -> **Generate a private key**. Do **not** delete the old key yet.
-2. **Deploy to Buildbot master:** Update `secrets/github_app_private_key.pem` on `buildbot.halide-lang.org` and restart/reconfig master.
-3. **Deploy to each Linux GPU runner (`linux-worker-1`, `linux-worker-4`):**
+2. **Deploy to each Linux GPU runner (`linux-worker-1`, `linux-worker-4`):**
    ```bash
    sudo install -m 0640 -o root -g halide-runner /tmp/new_key.pem \
      /etc/halide-gpu-runner/github_app_private_key.pem
@@ -324,11 +323,11 @@ GitHub Apps support multiple active private keys simultaneously, allowing zero-d
    sudo systemctl restart halide-gpu-runner.service
    journalctl -u halide-gpu-runner.service -n 30 --no-pager
    ```
-4. **Deploy to each Windows GPU runner (`win-worker-3`, `win-worker-4`):**
+3. **Deploy to each Windows GPU runner (`win-worker-3`, `win-worker-4`):**
    - Replace `C:\halide-runner-secrets\github_app_private_key.pem` (preserving restricted ACLs).
    - Restart the scheduled task (or stop the active `run-supervisor.ps1` once idle and run `Start-ScheduledTask -TaskName "HalideGPURunnerSupervisor"`).
-5. **Verify:** Confirm each runner logs a fresh `Minted ephemeral JIT config` using the new key.
-6. **Revoke the old key:** Delete the previous private key from the `halide-ci` GitHub App settings page.
+4. **Verify:** Confirm each runner logs a fresh `Minted ephemeral JIT config` using the new key.
+5. **Revoke the old key:** Delete the previous private key from the `halide-ci` GitHub App settings page.
 
 ---
 

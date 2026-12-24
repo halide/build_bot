@@ -1,18 +1,19 @@
 {
 	# Expose Prometheus metrics on the admin endpoint (localhost:2019/metrics
 	# inside the container) so we can snapshot in-flight requests and accepted
-	# vs. active connections on demand while diagnosing download failures:
+	# vs. active connections on demand:
 	#   docker compose exec caddy wget -qO- 127.0.0.1:2019/metrics | grep caddy_
 	# (use 127.0.0.1, not localhost: admin binds IPv4 only and wget prefers ::1)
 	metrics
 }
 
 buildbot.halide-lang.org {
-	redir / /master/ temporary
+	# Redirect legacy Buildbot PR links to the status landing page.
+	redir /master / temporary
+	redir /master/* / temporary
 
-	handle_path /master/* {
-		reverse_proxy buildbot:8012
-	}
+	root * /srv
+	file_server
 
 	handle_errors {
 		root * /srv
