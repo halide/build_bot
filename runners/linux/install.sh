@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Host setup script for a fresh Ubuntu 24.04 LTS NVIDIA GPU runner machine
+# Host setup and upgrade script for a Linux NVIDIA GPU runner machine
 # (e.g. linux-worker-1, linux-worker-4).
+#
+# Re-running this script on an already-provisioned host safely upgrades the
+# checkout (when clean), Docker/NVIDIA config, runner container image,
+# supervisor virtualenv, and systemd unit, then restarts the service.
 #
 # Usage:
 #   sudo ./install.sh [runner-name]   # defaults to $(hostname -s)
@@ -12,6 +16,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RUNNERS_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+REPO_DIR="$(cd -- "${RUNNERS_DIR}/.." && pwd)"
 
 RUNNER_NAME="${1:-$(hostname -s)}"
 SERVICE_USER="${HALIDE_RUNNER_SERVICE_USER:-halide-runner}"
@@ -33,6 +38,23 @@ info() {
 
 if [[ $EUID -ne 0 ]]; then
   fail "Please run this script as root (e.g. sudo $0 [runner-name])."
+fi
+
+if [[ -z ${HALIDE_INSTALL_UPDATED:-} && -z ${HALIDE_SKIP_GIT_PULL:-} ]] \
+  && command -v git >/dev/null 2>&1 \
+  && git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if [[ -z $(git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" status --porcelain) ]] \
+    && git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
+    before_rev="$(git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" rev-parse HEAD)"
+    info "Updating ${REPO_DIR} via git pull --ff-only..."
+    git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" pull --ff-only
+    after_rev="$(git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" rev-parse HEAD)"
+    if [[ $before_rev != "$after_rev" ]]; then
+      info "Repository updated (${before_rev:0:7} -> ${after_rev:0:7}); re-running install.sh..."
+      export HALIDE_INSTALL_UPDATED=1
+      exec "${SCRIPT_DIR}/install.sh" "$@"
+    fi
+  fi
 fi
 
 if [[ -r /etc/os-release ]]; then
@@ -66,10 +88,12 @@ info "Detected healthy NVIDIA GPU with driver ${driver_version}."
 # 2. Install base prerequisites and Docker Engine
 ##
 
-info "Installing base APT prerequisites..."
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y --no-install-recommends ca-certificates curl gnupg
+if ! dpkg -s ca-certificates curl gnupg >/dev/null 2>&1; then
+  info "Installing base APT prerequisites..."
+  apt-get update
+  apt-get install -y --no-install-recommends ca-certificates curl gnupg
+fi
 
 if ! command -v docker >/dev/null 2>&1; then
   info "Installing Docker Engine from Docker's official Ubuntu repository..."
@@ -112,9 +136,38 @@ if ! command -v nvidia-ctk >/dev/null 2>&1; then
   apt-get install -y --no-install-recommends nvidia-container-toolkit
 fi
 
-info "Configuring Docker runtime for NVIDIA Container Toolkit..."
+info "Configuring Docker runtime for NVIDIA Container Toolkit (with cgroupfs driver)..."
+daemon_json="/etc/docker/daemon.json"
+prev_daemon_json=""
+if [[ -f $daemon_json ]]; then
+  prev_daemon_json="$(cat "$daemon_json")"
+fi
+
 nvidia-ctk runtime configure --runtime=docker
-systemctl restart docker.service
+
+# Use Docker's cgroupfs driver instead of systemd so host systemd daemon-reloads
+# do not wipe NVIDIA Container Toolkit device cgroup permissions mid-job
+# ("Failed to initialize NVML: Unknown Error").
+python3 - "$daemon_json" <<'PY'
+import json
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+raw = path.read_text(encoding="utf-8") if path.exists() else ""
+data = json.loads(raw) if raw.strip() else {}
+exec_opts = [opt for opt in data.get("exec-opts", []) if not str(opt).startswith("native.cgroupdriver=")]
+exec_opts.append("native.cgroupdriver=cgroupfs")
+data["exec-opts"] = exec_opts
+path.write_text(json.dumps(data, indent=4, sort_keys=True) + "\n", encoding="utf-8")
+PY
+
+new_daemon_json="$(cat "$daemon_json")"
+cgroup_driver="$(docker info --format '{{.CgroupDriver}}' 2>/dev/null || true)"
+if [[ $prev_daemon_json != "$new_daemon_json" || $cgroup_driver != "cgroupfs" ]]; then
+  info "Restarting docker.service to apply updated ${daemon_json}..."
+  systemctl restart docker.service
+fi
 
 ##
 # 4. Install uv to /usr/local/bin
@@ -155,9 +208,9 @@ fi
 info "Building runner container image ${IMAGE_NAME}..."
 docker build --tag "$IMAGE_NAME" "$SCRIPT_DIR"
 
-info "Verifying NVIDIA GPU passthrough inside ${IMAGE_NAME}..."
-docker run --rm --gpus all --entrypoint nvidia-smi "$IMAGE_NAME" \
-  --query-gpu=name,driver_version --format=csv,noheader
+info "Verifying NVIDIA GPU passthrough and runtime libraries inside ${IMAGE_NAME}..."
+docker run --rm --gpus all --entrypoint bash "$IMAGE_NAME" -c \
+  'set -euo pipefail; nvidia-smi --query-gpu=name,driver_version --format=csv,noheader; test -f /etc/OpenCL/vendors/nvidia.icd; ldconfig -p | grep -q libgomp.so.1'
 
 ##
 # 7. Sync lightweight Python supervisor environment

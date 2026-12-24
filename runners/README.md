@@ -184,16 +184,15 @@ journalctl -u halide-gpu-runner.service -f
      'ctest --version && nvidia-smi --query-gpu=name,driver_version --format=csv,noheader && ! command -v gcc'
    ```
 
-### 5. Updating the Runner Image (`actions/runner` Version Bump)
+### 5. Upgrading the Runner Host & Container Image
 
-When GitHub requires a newer `actions/runner` version:
-1. Update `RUNNER_VERSION` and `RUNNER_SHA256` in `runners/linux/Dockerfile` (and `runners/windows/install.ps1`).
-2. Pull the update on each host, rebuild the image, and restart the service:
-   ```bash
-   cd /opt/halide-build-bot && sudo git pull
-   sudo docker build -t halide-gpu-runner:latest /opt/halide-build-bot/runners/linux
-   sudo systemctl restart halide-gpu-runner.service
-   ```
+Re-running `install.sh` on an already-provisioned host is idempotent and upgrades the checkout (when clean via `git pull --ff-only`), Docker/NVIDIA config, `halide-gpu-runner:latest` image, supervisor virtualenv, and systemd unit, then restarts the service:
+
+```bash
+sudo /opt/halide-build-bot/runners/linux/install.sh
+```
+
+*(When GitHub requires a newer `actions/runner` version, bump `RUNNER_VERSION` and `RUNNER_SHA256` in `runners/linux/Dockerfile` and `runners/windows/install.ps1` first, then run `install.sh` on each Linux host.)*
 
 ---
 
