@@ -10,6 +10,7 @@
   become: true
   gather_facts: false
   vars:
+    bastion_ssh_port: 2222
     jump_permit_open:
       - linux-worker-1:22
       - linux-worker-4:22
@@ -18,10 +19,11 @@
       - win-worker-3:3389
       - win-worker-4:3389
   handlers:
-    - name: Reload ssh
-      ansible.builtin.service:
+    - name: Restart ssh
+      ansible.builtin.systemd_service:
         name: ssh
-        state: reloaded
+        daemon_reload: true
+        state: restarted
 
   tasks:
     - name: Ensure tailscaled service is enabled and running
@@ -29,6 +31,24 @@
         name: tailscaled
         state: started
         enabled: true
+
+    - name: Remove legacy ssh.socket listen.conf drop-in
+      ansible.builtin.file:
+        path: /etc/systemd/system/ssh.socket.d/listen.conf
+        state: absent
+
+    - name: Check whether ssh.socket unit exists (Ubuntu 24.04+)
+      ansible.builtin.stat:
+        path: /usr/lib/systemd/system/ssh.socket
+      register: ssh_socket_unit
+
+    - name: Disable ssh.socket in favor of standalone ssh.service
+      ansible.builtin.systemd_service:
+        name: ssh.socket
+        enabled: false
+        state: stopped
+      when: ssh_socket_unit.stat.exists
+      notify: Restart ssh
 
     - name: Install hardened SSH jump-host drop-in config
       ansible.builtin.copy:
@@ -39,12 +59,20 @@
         validate: "/usr/sbin/sshd -t -f %s"
         content: |
           # Managed by halide/build_bot ansible/playbooks/bastion.yml
+          Port {{ bastion_ssh_port }}
           PasswordAuthentication no
           KbdInteractiveAuthentication no
           AllowAgentForwarding no
           AllowTcpForwarding local
           PermitOpen {{ jump_permit_open | join(' ') }}
-      notify: Reload ssh
+      notify: Restart ssh
+
+    - name: Ensure standalone ssh.service is enabled and running
+      ansible.builtin.systemd_service:
+        name: ssh
+        daemon_reload: true
+        enabled: true
+        state: started
 
     - name: Check Tailscale connectivity
       ansible.builtin.command:

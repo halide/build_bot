@@ -1,0 +1,315 @@
+---
+# Deploy or upgrade Beszel monitoring agents across all four GPU runners.
+#
+# Automatically reads the Beszel Hub SSH public key from the running `beszel`
+# container on halide-bastion (override with -e beszel_key="ssh-ed25519 ...").
+# Each agent binds strictly to its Tailscale IPv4 address on TCP port 45876
+# (matching tailscale/policy.hujson: tag:bastion -> tag:gpu-runner:45876).
+#
+# Optional extra vars:
+#   -e beszel_key="ssh-ed25519 ..."    Override hub public key lookup
+#   -e beszel_force_upgrade=true       Re-download agent binary even if present
+
+- name: Fetch Beszel Hub SSH public key from bastion
+  hosts: bastion
+  gather_facts: false
+  tasks:
+    - name: Read /beszel_data/id_ed25519.pub from Beszel Hub container
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: docker compose -f ~/build_bot/docker-compose.yml exec -T beszel cat /beszel_data/id_ed25519.pub
+      register: hub_pubkey_cmd
+      changed_when: false
+      when: beszel_key is not defined
+
+    - name: Store Beszel Hub public key fact
+      ansible.builtin.set_fact:
+        resolved_beszel_key: "{{ beszel_key | default(hub_pubkey_cmd.stdout | trim) }}"
+
+    - name: Ensure Beszel Hub public key is non-empty
+      ansible.builtin.assert:
+        that:
+          - resolved_beszel_key is match('^ssh-')
+        fail_msg: >-
+          Could not read Beszel Hub SSH public key from /beszel_data/id_ed25519.pub.
+          Ensure Beszel Hub is running at https://buildbot.halide-lang.org/status
+          or pass -e beszel_key="ssh-ed25519 ...".
+
+- name: Deploy Beszel agent on Linux GPU runners
+  hosts: linux_runners
+  serial: 1
+  become: true
+  gather_facts: false
+  vars:
+    beszel_version: "0.21.2"
+    beszel_linux_sha256: "55e2b860b681bbabb647b34c415580c95365e76db05ab70832ce0abd8a89f788"
+    beszel_port: 45876
+    beszel_force_upgrade: false
+    beszel_hub_key: "{{ hostvars['halide-bastion']['resolved_beszel_key'] }}"
+  handlers:
+    - name: Reload and restart beszel-agent
+      ansible.builtin.systemd_service:
+        name: beszel-agent.service
+        daemon_reload: true
+        enabled: true
+        state: restarted
+
+  tasks:
+    - name: Query host Tailscale IPv4 address
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: tailscale ip -4 | head -n 1
+      register: ts_ip
+      changed_when: false
+
+    - name: Verify Tailscale IPv4 was found
+      ansible.builtin.assert:
+        that:
+          - ts_ip.stdout | trim | length > 0
+        fail_msg: "tailscale ip -4 returned no IPv4 address on {{ inventory_hostname }}"
+
+    - name: Create dedicated beszel system user
+      ansible.builtin.user:
+        name: beszel
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+
+    - name: Add beszel user to docker group for container metrics
+      ansible.builtin.user:
+        name: beszel
+        groups: docker
+        append: true
+
+    - name: Check installed beszel-agent version
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/beszel-agent
+          - -v
+      register: installed_agent_version
+      changed_when: false
+      failed_when: false
+
+    - name: Download and install glibc beszel-agent binary (for NVML GPU support)
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          url="https://github.com/henrygd/beszel/releases/download/v{{ beszel_version }}/beszel-agent_linux_amd64_glibc.tar.gz"
+          curl --fail --show-error --silent --location "$url" -o "$tmp/agent.tar.gz"
+          echo "{{ beszel_linux_sha256 }}  $tmp/agent.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$tmp/agent.tar.gz" -C "$tmp" beszel-agent
+          install -m 0755 -o root -g root "$tmp/beszel-agent" /usr/local/bin/beszel-agent
+      when: >-
+        beszel_force_upgrade | bool or
+        installed_agent_version.rc != 0 or
+        (beszel_version not in (installed_agent_version.stdout | default('')))
+      notify: Reload and restart beszel-agent
+
+    - name: Ensure /etc/beszel-agent directory exists
+      ansible.builtin.file:
+        path: /etc/beszel-agent
+        state: directory
+        owner: root
+        group: beszel
+        mode: "0750"
+
+    - name: Write Beszel Hub public key file
+      ansible.builtin.copy:
+        dest: /etc/beszel-agent/key.pub
+        content: "{{ beszel_hub_key }}\n"
+        owner: root
+        group: beszel
+        mode: "0640"
+      notify: Reload and restart beszel-agent
+
+    - name: Install beszel-agent systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/beszel-agent.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Beszel Monitoring Agent
+          After=network-online.target tailscaled.service
+          Wants=network-online.target tailscaled.service
+
+          [Service]
+          Type=simple
+          User=beszel
+          Group=beszel
+          SupplementaryGroups=docker
+          Environment="LISTEN={{ ts_ip.stdout | trim }}:{{ beszel_port }}"
+          Environment="KEY_FILE=/etc/beszel-agent/key.pub"
+          Environment="GPU_COLLECTOR=nvml,nvidia-smi"
+          ExecStart=/usr/local/bin/beszel-agent
+          Restart=always
+          RestartSec=5
+          NoNewPrivileges=true
+          PrivateTmp=true
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Reload and restart beszel-agent
+
+    - name: Flush handlers to start/restart beszel-agent
+      ansible.builtin.meta: flush_handlers
+
+    - name: Ensure beszel-agent service is active
+      ansible.builtin.systemd_service:
+        name: beszel-agent.service
+        enabled: true
+        state: started
+
+    - name: Print Beszel Hub connection endpoint
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} -> {{ ts_ip.stdout | trim }}:{{ beszel_port }}"
+
+- name: Deploy Beszel agent on Windows GPU runners
+  hosts: windows_runners
+  serial: 1
+  gather_facts: false
+  vars:
+    beszel_version: "0.21.2"
+    beszel_windows_sha256: "34fd3ee015009fb511eb32c155082b03f76c50da71ca9a7daed161925894e0e0"
+    beszel_port: 45876
+    beszel_force_upgrade: false
+    beszel_hub_key: "{{ hostvars['halide-bastion']['resolved_beszel_key'] }}"
+  tasks:
+    - name: Install and configure beszel-agent Windows service via NSSM
+      ansible.windows.win_powershell:
+        parameters:
+          Version: "{{ beszel_version }}"
+          ExpectedSha256: "{{ beszel_windows_sha256 }}"
+          Port: "{{ beszel_port }}"
+          HubKey: "{{ beszel_hub_key }}"
+          ForceUpgrade: "{{ beszel_force_upgrade | bool }}"
+        script: |
+          param(
+              [string]$Version,
+              [string]$ExpectedSha256,
+              [int]$Port,
+              [string]$HubKey,
+              [string]$ForceUpgrade
+          )
+          $ErrorActionPreference = "Stop"
+          $forceUpgradeBool = $ForceUpgrade -ieq "true"
+
+          $tsExe = "C:\Program Files\Tailscale\tailscale.exe"
+          $tsIp = (& $tsExe ip -4 | Select-Object -First 1).Trim()
+          if (-not $tsIp) {
+              throw "tailscale ip -4 returned no IPv4 address"
+          }
+
+          $installDir = "C:\Program Files\beszel-agent"
+          $agentExe = Join-Path $installDir "beszel-agent.exe"
+          $dataDir = "C:\ProgramData\beszel-agent"
+          $logDir = Join-Path $dataDir "logs"
+          $keyFile = Join-Path $dataDir "key.pub"
+
+          New-Item -ItemType Directory -Path $installDir, $dataDir, $logDir -Force | Out-Null
+
+          # Ensure NSSM is available.
+          $nssm = Get-Command nssm -ErrorAction SilentlyContinue
+          if (-not $nssm) {
+              & winget install -e --id NSSM.NSSM --accept-package-agreements --accept-source-agreements
+              $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
+              $nssm = Get-Command nssm -ErrorAction SilentlyContinue
+              if (-not $nssm) {
+                  $found = Get-ChildItem -Path "C:\Program Files\WinGet\Packages", "C:\ProgramData\chocolatey" -Filter "nssm.exe" -Recurse -ErrorAction SilentlyContinue |
+                      Where-Object { $_.FullName -match "win64|amd64" -or $_.FullName -notmatch "win32" } |
+                      Select-Object -First 1
+                  if (-not $found) { throw "nssm.exe not found after winget install" }
+                  $nssmPath = $found.FullName
+              } else {
+                  $nssmPath = $nssm.Source
+              }
+          } else {
+              $nssmPath = $nssm.Source
+          }
+
+          $needsInstall = $forceUpgradeBool -or -not (Test-Path -LiteralPath $agentExe -PathType Leaf)
+          if (-not $needsInstall) {
+              $verOut = (& $agentExe -v 2>&1) -join " "
+              if ($verOut -notmatch [regex]::Escape($Version)) {
+                  $needsInstall = $true
+              }
+          }
+
+          $existingSvc = Get-Service -Name "beszel-agent" -ErrorAction SilentlyContinue
+          if ($needsInstall) {
+              $tmpDir = Join-Path $env:TEMP ("beszel-agent-" + [Guid]::NewGuid().ToString("N"))
+              $zipPath = Join-Path $tmpDir "beszel-agent.zip"
+              try {
+                  New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+                  $url = "https://github.com/henrygd/beszel/releases/download/v$Version/beszel-agent_windows_amd64.zip"
+                  Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+                  $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                  if ($actualHash -ne $ExpectedSha256.ToLowerInvariant()) {
+                      throw "SHA-256 mismatch for beszel-agent_windows_amd64.zip: expected $ExpectedSha256, got $actualHash"
+                  }
+                  if ($existingSvc -and $existingSvc.Status -eq "Running") {
+                      Stop-Service -Name "beszel-agent" -Force
+                  }
+                  Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force
+                  $extracted = Join-Path $tmpDir "beszel-agent.exe"
+                  if (-not (Test-Path -LiteralPath $extracted -PathType Leaf)) {
+                      throw "beszel-agent.exe not found inside archive"
+                  }
+                  Copy-Item -LiteralPath $extracted -Destination $agentExe -Force
+              } finally {
+                  Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+          }
+
+          # Write Hub public key with ASCII encoding (no BOM) and restricted ACLs.
+          [System.IO.File]::WriteAllText($keyFile, "$HubKey`n", [System.Text.UTF8Encoding]::new($false))
+          & icacls $keyFile /inheritance:r /grant:r "Administrators:F" "SYSTEM:F" | Out-Null
+
+          if (-not $existingSvc) {
+              & $nssmPath install beszel-agent $agentExe | Out-Null
+          } else {
+              & $nssmPath set beszel-agent Application $agentExe | Out-Null
+          }
+          & $nssmPath set beszel-agent AppDirectory $installDir | Out-Null
+          & $nssmPath set beszel-agent Start SERVICE_DELAYED_AUTO_START | Out-Null
+          & $nssmPath set beszel-agent DependOnService Tailscale | Out-Null
+          & $nssmPath set beszel-agent AppStdout (Join-Path $logDir "beszel-agent.log") | Out-Null
+          & $nssmPath set beszel-agent AppStderr (Join-Path $logDir "beszel-agent.log") | Out-Null
+          & $nssmPath set beszel-agent AppRotateFiles 1 | Out-Null
+          & $nssmPath set beszel-agent AppRotateBytes 5242880 | Out-Null
+          & $nssmPath set beszel-agent AppEnvironmentExtra `
+              "LISTEN=${tsIp}:${Port}" `
+              "KEY_FILE=$keyFile" `
+              "GPU_COLLECTOR=nvml,nvidia-smi" | Out-Null
+
+          # Allow Beszel Hub inbound strictly from the Tailscale CGNAT range.
+          $ruleName = "Beszel-Agent-Tailscale-In"
+          $existingRule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+          if (-not $existingRule) {
+              New-NetFirewallRule `
+                  -Name $ruleName `
+                  -DisplayName "Beszel Agent (Tailscale)" `
+                  -Direction Inbound `
+                  -Protocol TCP `
+                  -LocalPort $Port `
+                  -RemoteAddress "100.64.0.0/10" `
+                  -Action Allow `
+                  -Enabled True | Out-Null
+          }
+
+          Restart-Service -Name "beszel-agent" -Force
+          $svc = Get-Service -Name "beszel-agent"
+          if ($svc.Status -ne "Running") {
+              throw "beszel-agent service failed to start (status=$($svc.Status))"
+          }
+
+          Write-Output "$env:COMPUTERNAME -> ${tsIp}:${Port} (beszel-agent v$Version running)"
+      register: win_beszel
+
+    - name: Print Beszel Hub connection endpoint
+      ansible.builtin.debug:
+        msg: "{{ win_beszel.output }}"
