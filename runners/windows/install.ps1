@@ -46,6 +46,7 @@ param(
     [string]$MinDriverVersion = "576.02",
     [switch]$SkipOpenSSH,
     [switch]$SkipDefenderExclusion,
+    [switch]$SkipDisableSmartAppControl,
     [switch]$SkipAutoLogon,
     [switch]$SkipScheduledTask
 )
@@ -695,13 +696,30 @@ if ($isAdmin)
         }
     }
 
-    $sacState = Get-ItemPropertyValue -Path "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy" -Name "VerifiedAndReputablePolicyState" -ErrorAction SilentlyContinue
+    $ciPolicyPath = "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy"
+    $sacState = Get-ItemPropertyValue -Path $ciPolicyPath -Name "VerifiedAndReputablePolicyState" -ErrorAction SilentlyContinue
     if ($sacState -eq 1 -or $sacState -eq 2)
     {
         $sacMode = if ($sacState -eq 1) { "Enforcing (1)" } else { "Evaluation Mode (2)" }
-        Write-Warning ("Windows Smart App Control is enabled ($sacMode). Smart App Control ignores Defender " +
-            "exclusions and scans every newly downloaded unsigned test executable (~2-3s penalty per binary). " +
-            "Disable it in Windows Security -> App & browser control -> Smart App Control settings -> Off.")
+        if ($SkipDisableSmartAppControl)
+        {
+            Write-Warning ("Windows Smart App Control is enabled ($sacMode) and -SkipDisableSmartAppControl was set. " +
+                "Smart App Control ignores Defender exclusions and adds ~2-3s per unsigned test executable.")
+        }
+        else
+        {
+            try
+            {
+                Write-Host "Disabling Windows Smart App Control (was $sacMode)..."
+                Set-ItemProperty -Path $ciPolicyPath -Name "VerifiedAndReputablePolicyState" -Value 0 -Type DWord -ErrorAction Stop
+                Write-Host "Set VerifiedAndReputablePolicyState = 0 (reboot required to deactivate Smart App Control)."
+            }
+            catch
+            {
+                Write-Warning ("Failed to disable Windows Smart App Control ($sacMode): $($_.Exception.Message). " +
+                    "Disable it manually in Windows Security -> App & browser control -> Smart App Control settings -> Off.")
+            }
+        }
     }
 }
 
