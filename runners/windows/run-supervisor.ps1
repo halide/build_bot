@@ -60,6 +60,18 @@ if (-not $TempDir)
     $TempDir = Join-Path $RunnerDir "_temp"
 }
 
+# Ensure pre-installed CUDA runtime DLLs (installed by install.ps1) are visible on PATH
+# even before a full Windows reboot refreshes the interactive session's Machine PATH.
+$cudaRuntimeBinDir = Join-Path $StateDir "cuda-12.9\bin"
+if (Test-Path -LiteralPath $cudaRuntimeBinDir -PathType Container)
+{
+    $currentEntries = @($env:Path.Split(";") | Where-Object { $_ })
+    if ($currentEntries -notcontains $cudaRuntimeBinDir)
+    {
+        $env:Path = "$cudaRuntimeBinDir;$env:Path"
+    }
+}
+
 $moduleArgs = @(
     "-B",
     "-u",

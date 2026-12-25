@@ -4,29 +4,29 @@ on:
   push:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+permissions:
+  contents: read
+
 jobs:
-  pytest:
-    name: GPU runner supervisor tests
+  validate:
+    name: CI validations
     runs-on: ubuntu-slim
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Check uv lockfiles
+        run: |
+          uv lock --check
+          uv lock --check --directory runners
 
       - name: Test standalone GPU runner supervisor package
         run: uv run --directory runners pytest
-
-  uv-lock:
-    runs-on: ubuntu-slim
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - run: uv lock --check
-      - run: uv lock --check --directory runners
-
-  ruff:
-    runs-on: ubuntu-slim
-    steps:
-      - uses: actions/checkout@v4
 
       - name: Check linter rules
         uses: astral-sh/ruff-action@v3
@@ -36,53 +36,20 @@ jobs:
         with:
           args: "format --check"
 
-  ty:
-    runs-on: ubuntu-slim
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-
       - name: Type-check GPU runner supervisor
         run: uv run --directory runners ty check --error-on-warning supervisor tests
-
-  bandit:
-    runs-on: ubuntu-slim
-    steps:
-      - uses: actions/checkout@v4
 
       - name: Run bandit
         run: pipx run bandit -c pyproject.toml -r runners/supervisor
 
-  codespell:
-    runs-on: ubuntu-slim
-    steps:
-      - uses: actions/checkout@v4
-
       - name: Run codespell
         run: pipx run codespell
-
-  vulture:
-    runs-on: ubuntu-slim
-    steps:
-      - uses: actions/checkout@v4
 
       - name: Run vulture
         run: pipx run vulture runners/supervisor
 
-  caddy-fmt:
-    runs-on: ubuntu-slim
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-
       - name: Check Caddyfile formatting
         run: uvx --from caddy-bin caddy fmt --diff caddy/Caddyfile
-
-  ansible-syntax:
-    runs-on: ubuntu-slim
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
 
       - name: Install Ansible collections
         run: uv run --group ops ansible-galaxy collection install -r ansible/requirements.yml
@@ -97,8 +64,9 @@ jobs:
 
   deploy:
     name: Deploy to buildbot.halide-lang.org
-    needs: [ pytest, uv-lock, ruff, ty, bandit, codespell, vulture, caddy-fmt, ansible-syntax ]
+    needs: [ validate ]
     runs-on: ubuntu-slim
+    timeout-minutes: 10
     if: github.repository == 'halide/build_bot' && github.ref == 'refs/heads/master'
     concurrency:
       group: deploy

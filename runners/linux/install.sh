@@ -210,7 +210,10 @@ docker build --tag "$IMAGE_NAME" "$SCRIPT_DIR"
 
 info "Verifying NVIDIA GPU passthrough and runtime libraries inside ${IMAGE_NAME}..."
 docker run --rm --gpus all --entrypoint bash "$IMAGE_NAME" -c \
-  'set -euo pipefail; nvidia-smi --query-gpu=name,driver_version --format=csv,noheader; test -f /etc/OpenCL/vendors/nvidia.icd; ldconfig -p | grep -q libgomp.so.1'
+  'set -euo pipefail; command -v zstd >/dev/null; nvidia-smi --query-gpu=name,driver_version --format=csv,noheader; test -f /etc/OpenCL/vendors/nvidia.icd; ldconfig -p | grep -q libgomp.so.1; ldconfig -p | grep -q libcudart.so.12; ldconfig -p | grep -q libcublas.so.12; ldconfig -p | grep -q libcublasLt.so.12'
+
+info "Pruning dangling Docker images..."
+docker image prune -f >/dev/null || true
 
 ##
 # 7. Sync lightweight Python supervisor environment

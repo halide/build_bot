@@ -11,7 +11,7 @@ import requests
 from supervisor.config import SupervisorConfig
 from supervisor.executor import ExecutionResult, RunnerExecutor
 from supervisor.github_auth import GitHubAppClient, make_runner_instance_name
-from supervisor.health import GpuHealthResult, check_nvidia_gpu
+from supervisor.health import GpuHealthResult, check_nvidia_gpu, gpu_capability_labels
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +148,8 @@ class RunnerSupervisor:
 
         logger.info("GPU healthy: %s", health.reason)
 
+        effective_labels = tuple(dict.fromkeys((*self._config.labels, *gpu_capability_labels(health.gpus))))
+
         instance_name = make_runner_instance_name(
             self._config.runner_name,
             unique_suffix=self._config.unique_name_suffix,
@@ -155,7 +157,7 @@ class RunnerSupervisor:
         try:
             jit_config = self._github_client.generate_jitconfig(
                 name=instance_name,
-                labels=self._config.labels,
+                labels=effective_labels,
                 repo=self._config.repo if self._config.org is None else None,
                 org=self._config.org,
                 runner_group_id=self._config.runner_group_id,
@@ -175,7 +177,7 @@ class RunnerSupervisor:
             "Minted ephemeral JIT config for runner %s (id=%s, labels=%s)",
             jit_config.runner_name,
             jit_config.runner_id,
-            ",".join(self._config.labels),
+            ",".join(effective_labels),
         )
 
         started = self._clock_fn()

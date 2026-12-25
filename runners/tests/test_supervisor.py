@@ -37,7 +37,14 @@ from supervisor.github_auth import (
     load_private_key,
     make_runner_instance_name,
 )
-from supervisor.health import GpuHealthResult, GpuInfo, check_nvidia_gpu, parse_driver_version
+from supervisor.health import (
+    GpuHealthResult,
+    GpuInfo,
+    check_nvidia_gpu,
+    gpu_capability_labels,
+    parse_compute_capability,
+    parse_driver_version,
+)
 from supervisor.loop import EXIT_CIRCUIT_BREAKER, RunnerSupervisor
 
 
@@ -287,7 +294,7 @@ def test_check_nvidia_gpu_healthy() -> None:
     completed = subprocess.CompletedProcess(
         args=["nvidia-smi"],
         returncode=0,
-        stdout="NVIDIA GeForce RTX 4090, 575.57.08, 24564, 34, P8\n",
+        stdout="NVIDIA GeForce RTX 4090, 575.57.08, 24564, 34, P8, 8.9\n",
         stderr="",
     )
     with patch("supervisor.health.subprocess.run", return_value=completed) as mock_run:
@@ -301,9 +308,68 @@ def test_check_nvidia_gpu_healthy() -> None:
         memory_total_mib="24564",
         temperature_c="34",
         pstate="P8",
+        compute_cap="8.9",
     )
     assert "RTX 4090" in result.reason
+    assert "sm_89" in result.reason
     mock_run.assert_called_once()
+
+
+def test_compute_capability_parsing_and_labels() -> None:
+    assert parse_compute_capability("8.6") == (8, 6)
+    assert parse_compute_capability("7.5") == (7, 5)
+    assert parse_compute_capability("[N/A]") is None
+    assert parse_compute_capability(None) is None
+
+    rtx2080 = GpuInfo("NVIDIA GeForce RTX 2080", "621.47", "8192", "34", "P8", "7.5")
+    rtx3070 = GpuInfo("NVIDIA GeForce RTX 3070", "620.73.04", "8192", "38", "P8", "8.6")
+    rtx4060 = GpuInfo("NVIDIA GeForce RTX 4060", "610.88", "8192", "35", "P8", "8.9")
+    unknown = GpuInfo("NVIDIA GPU", "610.88", "8192", "35", "P8", None)
+
+    assert gpu_capability_labels(()) == ()
+    assert gpu_capability_labels((rtx2080,)) == ()
+    assert gpu_capability_labels((rtx3070,)) == ("sm80",)
+    assert gpu_capability_labels((rtx4060,)) == ("sm80",)
+    assert gpu_capability_labels((rtx3070, rtx2080)) == ()
+    assert gpu_capability_labels((rtx3070, unknown)) == ()
+
+
+def test_supervisor_appends_sm80_label_from_gpu_compute_capability(tmp_path: Path) -> None:
+    key_path = tmp_path / "key.pem"
+    key_path.write_text("dummy", encoding="utf-8")
+
+    for gpu, expect_sm80 in (
+        (GpuInfo("RTX 4060", "610.88", "8192", "35", "P8", "8.9"), True),
+        (GpuInfo("RTX 2080", "621.47", "8192", "34", "P8", "7.5"), False),
+    ):
+        config = SupervisorConfig(
+            mode="windows-native",
+            runner_name="win-worker",
+            org="halide",
+            private_key_path=key_path,
+            labels=DEFAULT_WINDOWS_LABELS,
+            once=True,
+            windows_native=WindowsNativeConfig(runner_dir=tmp_path),
+        )
+        github_client = Mock(spec=GitHubAppClient)
+        github_client.cleanup_offline_runners.return_value = 0
+        github_client.generate_jitconfig.return_value = JitConfig(
+            runner_id=1, runner_name="win-worker-1234", encoded_jit_config="JIT"
+        )
+        github_client.delete_runner.return_value = False
+        executor = Mock()
+        executor.run_once.return_value = ExecutionResult(exit_code=0)
+
+        supervisor = RunnerSupervisor(
+            config,
+            github_client,
+            executor,
+            health_check=lambda g=gpu: GpuHealthResult(healthy=True, reason="ok", gpus=(g,)),
+        )
+        assert supervisor.run_forever() == 0
+        minted_labels = github_client.generate_jitconfig.call_args.kwargs["labels"]
+        assert ("sm80" in minted_labels) is expect_sm80
+        assert len(minted_labels) == len(set(minted_labels))
 
 
 def test_check_nvidia_gpu_rejects_old_driver() -> None:

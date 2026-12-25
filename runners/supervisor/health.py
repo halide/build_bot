@@ -4,12 +4,13 @@ import re
 
 # Subprocess is used with a fixed argv list (shell=False) to invoke nvidia-smi.
 import subprocess  # nosec B404
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from supervisor.config import DEFAULT_MIN_DRIVER_VERSION
 
 NVIDIA_SMI_QUERY_ARGS = (
-    "--query-gpu=name,driver_version,memory.total,temperature.gpu,pstate",
+    "--query-gpu=name,driver_version,memory.total,temperature.gpu,pstate,compute_cap",
     "--format=csv,noheader,nounits",
 )
 
@@ -31,6 +32,7 @@ class GpuInfo:
     memory_total_mib: str
     temperature_c: str
     pstate: str
+    compute_cap: str | None = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,31 @@ def parse_driver_version(version_text: str) -> tuple[int, ...]:
     if not cleaned or not re.fullmatch(r"\d+(?:\.\d+)*", cleaned):
         raise ValueError(f"Invalid NVIDIA driver version string: {version_text!r}")
     return tuple(int(part) for part in cleaned.split("."))
+
+
+def parse_compute_capability(cap_text: str | None) -> tuple[int, int] | None:
+    """Parse a CUDA compute capability string like '8.6' into (major, minor)."""
+    if not cap_text:
+        return None
+    cleaned = cap_text.strip()
+    match = re.fullmatch(r"(\d+)\.(\d+)", cleaned)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)))
+
+
+def gpu_capability_labels(gpus: Sequence[GpuInfo]) -> tuple[str, ...]:
+    """Derive runner capability labels (e.g. 'sm80') satisfied by all detected GPUs."""
+    if not gpus:
+        return ()
+    caps = [parse_compute_capability(gpu.compute_cap) for gpu in gpus]
+    if any(cap is None for cap in caps):
+        return ()
+    min_cap = min(cap for cap in caps if cap is not None)
+    labels: list[str] = []
+    if min_cap >= (8, 0):
+        labels.append("sm80")
+    return tuple(labels)
 
 
 def _compare_versions(actual: tuple[int, ...], minimum: tuple[int, ...]) -> int:
@@ -117,6 +144,8 @@ def check_nvidia_gpu(
         fields = [part.strip() for part in line.split(",")]
         if len(fields) < 5:
             return GpuHealthResult(healthy=False, reason=f"Unexpected nvidia-smi output row: {line!r}")
+        raw_cap = fields[5] if len(fields) >= 6 else None
+        compute_cap = raw_cap if parse_compute_capability(raw_cap) is not None else None
         gpus.append(
             GpuInfo(
                 name=fields[0],
@@ -124,6 +153,7 @@ def check_nvidia_gpu(
                 memory_total_mib=fields[2],
                 temperature_c=fields[3],
                 pstate=fields[4],
+                compute_cap=compute_cap,
             )
         )
 
@@ -147,8 +177,12 @@ def check_nvidia_gpu(
                     gpus=tuple(gpus),
                 )
 
-    summary = "; ".join(
-        f"{gpu.name} (driver {gpu.driver_version}, {gpu.memory_total_mib} MiB, {gpu.temperature_c}C, {gpu.pstate})"
-        for gpu in gpus
-    )
+    def _format_gpu(gpu: GpuInfo) -> str:
+        cap_part = f", sm_{gpu.compute_cap.replace('.', '')}" if gpu.compute_cap else ""
+        return (
+            f"{gpu.name} (driver {gpu.driver_version}, {gpu.memory_total_mib} MiB, "
+            f"{gpu.temperature_c}C, {gpu.pstate}{cap_part})"
+        )
+
+    summary = "; ".join(_format_gpu(gpu) for gpu in gpus)
     return GpuHealthResult(healthy=True, reason=summary, gpus=tuple(gpus))
