@@ -19,11 +19,13 @@ These machines exist exclusively for **GPU test execution**: workflows build Hal
 
 | Physical Host | OS | Runner Base Name (default: hostname) | Labels (`runs-on`) |
 |---|---|---|---|
-| `linux-worker-1` | Ubuntu 24.04 LTS (x86-64) | `linux-worker-1` | `self-hosted`, `linux`, `x64`, `gpu`, `nvidia` |
-| `linux-worker-4` | Ubuntu 24.04 LTS (x86-64) | `linux-worker-4` | `self-hosted`, `linux`, `x64`, `gpu`, `nvidia` |
+| `linux-worker-1` | Ubuntu 24.04 LTS (x86-64) | `linux-worker-1` | `self-hosted`, `linux`, `x64`, `gpu`, `nvidia`, `sm80`* |
+| `linux-worker-4` | Ubuntu 24.04 LTS (x86-64) | `linux-worker-4` | `self-hosted`, `linux`, `x64`, `gpu`, `nvidia`, `sm80`* |
 | `win-worker-3` | Windows 11 / Server (x86-64) | `win-worker-3` | `self-hosted`, `windows`, `x64`, `gpu`, `nvidia`, `d3d12`, `vulkan` |
-| `win-worker-4` | Windows 11 / Server (x86-64) | `win-worker-4` | `self-hosted`, `windows`, `x64`, `gpu`, `nvidia`, `d3d12`, `vulkan` |
+| `win-worker-4` | Windows 11 / Server (x86-64) | `win-worker-4` | `self-hosted`, `windows`, `x64`, `gpu`, `nvidia`, `d3d12`, `vulkan`, `sm80`* |
 
+> \* Capability labels like `sm80` are detected dynamically via `nvidia-smi --query-gpu=compute_cap` (applied automatically whenever all detected GPUs have CUDA compute capability >= 8.0) rather than hardcoded per host.
+>
 > Each ephemeral registration appends an 8-character random hex suffix (for example `win-worker-3-a1b2c3d4`) to avoid HTTP 422 name collisions while GitHub finishes tearing down the previous ephemeral runner. Jobs always target labels, never individual runner names.
 
 ---
@@ -50,8 +52,9 @@ Inside the runner execution environment there are **no**:
 - Host-only `halide-ci` PEM private key at `/etc/halide-gpu-runner/github_app_private_key.pem` (`root:halide-runner`, mode `0640`)
 
 **Container (`runners/linux/Dockerfile`, base `ubuntu:24.04`):**
-- `ca-certificates`, `curl`, `tar`, `xz-utils` — artifact download & archive extraction
+- `ca-certificates`, `curl`, `tar`, `xz-utils`, `zstd` — artifact download & archive extraction
 - `cmake` — provides `ctest`
+- Pinned CUDA 12.9.1 runtime shared libraries (`libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12`) in `/usr/local/lib` (SHA-256 verified from NVIDIA's redistributable archives; no compilers, headers, or static archives)
 - `libgomp1` — OpenMP runtime linked by `apps/blur`
 - `libpng16-16t64`, `libjpeg-turbo8` — runtime image I/O libraries linked by Halide tests
 - `ocl-icd-libopencl1` (+ `/etc/OpenCL/vendors/nvidia.icd`), `libvulkan1` — OpenCL & Vulkan ICD loaders (NVIDIA driver libraries injected at runtime by NVIDIA Container Toolkit via `NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics`)
@@ -62,6 +65,7 @@ Inside the runner execution environment there are **no**:
 
 **Host (Windows 11 or Windows Server x86-64):**
 - NVIDIA Windows x86-64 display driver **R575+** (`>= 576.02` for native CUDA 12.9+ GA compatibility; supplies `nvcuda.dll`, `OpenCL.dll`, `vulkan-1.dll`, and WDDM D3D12 driver) with working `nvidia-smi`
+- Pinned CUDA 12.9.1 runtime DLLs (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`) in `C:\ProgramData\halide-gpu-runner\cuda-12.9\bin` (SHA-256 verified by `install.ps1` and added to Machine `PATH`)
 - `Microsoft.VCRedist.2015+.x64` (Visual C++ 2022 Redistributable x64, via `winget-packages.json`)
 - `Kitware.CMake` (provides `ctest`, via `winget-packages.json`)
 - `uv` (`C:\Program Files\uv\uv.exe`) — runs the lightweight Python supervisor (`pyjwt[crypto]` + `requests`, locked in `runners/uv.lock`)
@@ -246,7 +250,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\build_bot\runners\windows
 - Disables AC sleep, hibernation, and display sleep (`powercfg`), configures automatic Windows Time (`w32time`) NTP sync on boot, disables Windows Error Reporting crash dialogs (`DontShowUI = 1` in HKCU and HKLM), enables Windows long paths (`LongPathsEnabled = 1`), installs Windows Graphics Tools (`Tools.Graphics.DirectX*` for the D3D12 debug layer), and installs/enables OpenSSH Server (`sshd`, port 22 firewall rule, PowerShell default shell; opt out with `-SkipOpenSSH`)
 - Installs `Microsoft.VCRedist.2015+.x64` and `Kitware.CMake` via `winget`, ensuring `C:\Program Files\CMake\bin` (`ctest`) is on the Machine `PATH`
 - Installs `uv` into `C:\Program Files\uv`
-- Downloads `actions/runner` Windows x64, verifies its SHA-256 checksum, extracts it to `C:\actions-runner`, and adds a Windows Defender exclusion for `C:\actions-runner` to prevent real-time scanning stalls on freshly extracted test bundles (opt out with `-SkipDefenderExclusion`)
+- Downloads `actions/runner` Windows x64, verifies its SHA-256 checksum, extracts it to `C:\actions-runner`, adds a Windows Defender exclusion for `C:\actions-runner` (verifying it took effect and warning if Windows Smart App Control is active, since Smart App Control ignores Defender exclusions and adds ~2-3s per unsigned test binary; opt out with `-SkipDefenderExclusion`), and installs the pinned CUDA 12.9.1 runtime DLLs (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`) into `C:\ProgramData\halide-gpu-runner\cuda-12.9\bin` on Machine `PATH`
 - Creates `C:\halide-runner-secrets` with ACLs restricted to `Administrators`, `SYSTEM`, and `halide-runner`, and automatically installs any `halide-ci.YYYY-MM-DD*.private-key*.pem` found on the Desktop (removing the Desktop copy afterwards)
 - Syncs a `uv`-managed Python and lightweight supervisor virtualenv into machine-shared `C:\ProgramData\halide-gpu-runner` with read/execute ACLs for `halide-runner`
 - Registers the interactive logon Scheduled Task `HalideGPURunnerSupervisor` (`LogonType = Interactive`, `RunLevel = Limited`, org-scoped `-Org halide` by default)

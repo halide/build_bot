@@ -38,6 +38,11 @@ param(
     [string]$PrivateKeySource = "",
     [string]$RunnerVersion = "2.339.1",
     [string]$RunnerSha256 = "f9db00513c1fd98332b2a58c3a4ddc9598074e90f729f465c71a3057048ec54d",
+    [string]$CudaRuntimeVersion = "12.9.1",
+    [string]$CudaCudartArchive = "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip",
+    [string]$CudaCudartSha256 = "179e9c43b0735ffe67207b3da556eb5a0c50f3047961882b7657d3b822d34ef8",
+    [string]$CudaCublasArchive = "libcublas/windows-x86_64/libcublas-windows-x86_64-12.9.1.4-archive.zip",
+    [string]$CudaCublasSha256 = "d534d98b0b453a98914dbf3adf47d7e84b55037abf02f87466439e1dcef581ed",
     [string]$MinDriverVersion = "576.02",
     [switch]$SkipOpenSSH,
     [switch]$SkipDefenderExclusion,
@@ -677,11 +682,26 @@ if ($isAdmin)
         {
             Write-Host "Adding Windows Defender exclusion for $RunnerDir..."
             Add-MpPreference -ExclusionPath $RunnerDir -ErrorAction Stop
+            $normalizedRunnerDir = $RunnerDir.TrimEnd("\")
+            $exclusions = @((Get-MpPreference -ErrorAction SilentlyContinue).ExclusionPath | ForEach-Object { "$_".TrimEnd("\") })
+            if ($exclusions -notcontains $normalizedRunnerDir)
+            {
+                Write-Warning "Windows Defender exclusion for $RunnerDir was not recorded (Tamper Protection may be blocking it); verify in Windows Security."
+            }
         }
         catch
         {
             Write-Warning "Failed to add Windows Defender exclusion for ${RunnerDir}: $($_.Exception.Message)"
         }
+    }
+
+    $sacState = Get-ItemPropertyValue -Path "HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy" -Name "VerifiedAndReputablePolicyState" -ErrorAction SilentlyContinue
+    if ($sacState -eq 1 -or $sacState -eq 2)
+    {
+        $sacMode = if ($sacState -eq 1) { "Enforcing (1)" } else { "Evaluation Mode (2)" }
+        Write-Warning ("Windows Smart App Control is enabled ($sacMode). Smart App Control ignores Defender " +
+            "exclusions and scans every newly downloaded unsigned test executable (~2-3s penalty per binary). " +
+            "Disable it in Windows Security -> App & browser control -> Smart App Control settings -> Off.")
     }
 }
 
@@ -796,6 +816,83 @@ $uvCacheDir = Join-Path $env:TEMP "halide-gpu-runner-uv-cache"
 if (-not (Test-Path $StateDir))
 {
     New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
+}
+
+# Install pinned CUDA 12.9.1 runtime DLLs (cudart + cuBLAS only) into StateDir so
+# CUDA AOT test bundles do not need to transfer 600+ MB of cuBLAS DLLs on every job.
+$cudaRuntimeRoot = Join-Path $StateDir "cuda-12.9"
+$cudaRuntimeBinDir = Join-Path $cudaRuntimeRoot "bin"
+$cudaVersionMarker = Join-Path $cudaRuntimeRoot ".halide-cuda-runtime-version"
+$requiredCudaDlls = @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")
+$installedCudaVersion = if (Test-Path -LiteralPath $cudaVersionMarker -PathType Leaf) {
+    (Get-Content -LiteralPath $cudaVersionMarker -Raw).Trim()
+} else { "" }
+$cudaDllsPresent = @($requiredCudaDlls | Where-Object { -not (Test-Path -LiteralPath (Join-Path $cudaRuntimeBinDir $_) -PathType Leaf) }).Count -eq 0
+
+if ($installedCudaVersion -eq $CudaRuntimeVersion -and $cudaDllsPresent)
+{
+    Write-Host "Pinned CUDA $CudaRuntimeVersion runtime DLLs are already installed in $cudaRuntimeBinDir."
+}
+else
+{
+    $cudaBaseUrl = "https://developer.download.nvidia.com/compute/cuda/redist"
+    $cudaTempDir = Join-Path $env:TEMP ("halide-cuda-rt-" + [Guid]::NewGuid().ToString("N"))
+    $prevProgress = $ProgressPreference
+    try
+    {
+        $ProgressPreference = "SilentlyContinue"
+        New-Item -ItemType Directory -Path $cudaTempDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $cudaRuntimeBinDir -Force | Out-Null
+
+        $cudaPackages = @(
+            @{ Name = "cudart"; RelPath = $CudaCudartArchive; Sha256 = $CudaCudartSha256; Dlls = @("cudart64_12.dll") },
+            @{ Name = "cublas"; RelPath = $CudaCublasArchive; Sha256 = $CudaCublasSha256; Dlls = @("cublas64_12.dll", "cublasLt64_12.dll") }
+        )
+        foreach ($pkg in $cudaPackages)
+        {
+            $zipPath = Join-Path $cudaTempDir "$($pkg.Name).zip"
+            $extractDir = Join-Path $cudaTempDir $pkg.Name
+            Write-Host "Downloading CUDA $CudaRuntimeVersion $($pkg.Name) runtime archive..."
+            Invoke-WebRequest -Uri "$cudaBaseUrl/$($pkg.RelPath)" -OutFile $zipPath -UseBasicParsing
+            $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expectedHash = $pkg.Sha256.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash)
+            {
+                Fail "SHA-256 mismatch for $($pkg.RelPath)! Expected $expectedHash, got $actualHash."
+            }
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            foreach ($dllName in $pkg.Dlls)
+            {
+                $found = Get-ChildItem -Path $extractDir -Recurse -File -Filter $dllName | Select-Object -First 1
+                if (-not $found)
+                {
+                    Fail "Expected $dllName inside $($pkg.RelPath), but it was not found."
+                }
+                Copy-Item -LiteralPath $found.FullName -Destination (Join-Path $cudaRuntimeBinDir $dllName) -Force
+            }
+            Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        Set-Content -LiteralPath $cudaVersionMarker -Value $CudaRuntimeVersion -NoNewline
+        Write-Host "Installed CUDA $CudaRuntimeVersion runtime DLLs into $cudaRuntimeBinDir."
+    }
+    finally
+    {
+        $ProgressPreference = $prevProgress
+        Remove-Item -LiteralPath $cudaTempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if ($isAdmin)
+{
+    $currentMachinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+    $pathEntries = @($currentMachinePath.Split(";") | Where-Object { $_ })
+    if ($pathEntries -notcontains $cudaRuntimeBinDir)
+    {
+        [Environment]::SetEnvironmentVariable("Path", "$currentMachinePath;$cudaRuntimeBinDir", "Machine")
+        Write-Host "Added $cudaRuntimeBinDir to Machine PATH."
+    }
 }
 
 if ($isAdmin)
